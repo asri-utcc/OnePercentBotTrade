@@ -11,7 +11,10 @@ jest.mock('../src/binance/symbolInfo', () => ({
   getCached: jest.fn(),
   loadSymbol: jest.fn(),
 }));
-jest.mock('../src/db/models/Trade', () => ({ updateOne: jest.fn() }));
+jest.mock('../src/db/models/Trade', () => ({
+  updateOne: jest.fn(),
+  findById: jest.fn(() => ({ lean: () => Promise.resolve(null) })),
+}));
 jest.mock('axios', () => ({ get: jest.fn(async () => { throw new Error('offline'); }) }));
 
 const binanceRest = require('../src/binance/binanceRest');
@@ -111,5 +114,46 @@ describe('dustGuard', () => {
 
     Trade.updateOne.mockResolvedValue({ modifiedCount: 0 });
     expect(await dustGuard.parkToWaitingSellRecovery({ _id: 'a2' }, 'race')).toBe(false);
+  });
+});
+
+describe('dustGuard recovery target (WSR no_target fix)', () => {
+  afterEach(() => jest.clearAllMocks());
+
+  test('park sets waitingTargetPrice from the trade TP', async () => {
+    Trade.updateOne.mockResolvedValue({ modifiedCount: 1 });
+    await dustGuard.parkToWaitingSellRecovery({ _id: 'b1', symbol: 'XUSDT', targetSellPrice: 0.1266 }, 'test');
+    const [, update] = Trade.updateOne.mock.calls[0];
+    expect(update.$set.waitingTargetPrice).toBe(0.1266);
+    expect(update.$set.waitingSince).toBeInstanceOf(Date);
+    expect(Trade.findById).not.toHaveBeenCalled();
+  });
+
+  test('falls back to the DB TP when the in-memory doc lacks it', async () => {
+    Trade.updateOne.mockResolvedValue({ modifiedCount: 1 });
+    Trade.findById.mockReturnValueOnce({ lean: () => Promise.resolve({ targetSellPrice: 0.5 }) });
+    await dustGuard.parkToWaitingSellRecovery({ _id: 'b2', symbol: 'XUSDT' }, 'test');
+    expect(Trade.updateOne.mock.calls[0][1].$set.waitingTargetPrice).toBe(0.5);
+  });
+
+  test('parked trade with a target passes the WSR no_target check', () => {
+    const WSR = require('../src/services/waitingSellRecovery');
+    const Cls = WSR.WaitingSellRecovery || WSR.constructor;
+    const ctx = { currentMarketPrice: 0.12, stepSize: 0.01, minNotional: 5, sellQty: 63.54, tickSize: 0.0001 };
+    expect(Cls._evaluate({ waitingTargetPrice: 0.1266 }, ctx)).not.toBe('no_target');
+    expect(Cls._evaluate({}, ctx)).toBe('no_target');
+  });
+});
+
+describe('telegramNotifier cbv5PanicClose', () => {
+  test('renders when deepestLow/lastLower arrive as toFixed strings', () => {
+    const { renderMessage } = require('../src/services/telegramNotifier');
+    const msg = renderMessage('cbv5PanicClose', {
+      botName: 'B', symbol: 'STRKUSDT', timeframe: '3m', deepestLow: '0.060700', lastLower: '0.060812',
+      isBearish: true, isHighVolume: false, closedCount: 1, lockHours: 4, lockedUntil: 'x',
+    }, {});
+    expect(typeof msg).toBe('string');
+    expect(msg).toContain('0.060700');
+    expect(msg).toContain('0.060812');
   });
 });

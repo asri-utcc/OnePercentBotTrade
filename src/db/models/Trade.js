@@ -92,6 +92,12 @@ const tradeSchema = new mongoose.Schema(
     //   - เดิม: exhausted → reset counter → reconcile re-arm ทุก 5 นาที → loop ไม่จบ + Telegram spam
     holdingRetryParkedAt: { type: Date, default: null },
     holdingRetryAlertedAt: { type: Date, default: null },
+    // FIX-2026-12-26: waiting_sell_recovery fields (read by services/waitingSellRecovery).
+    //   Were only written by raw-collection scripts — not in the schema, so Model updates
+    //   silently dropped them and parked trades had no target (WSR skip 'no_target' forever).
+    waitingTargetPrice: { type: Number, default: undefined },
+    waitingMarketPrice: { type: Number, default: undefined },
+    waitingSince: { type: Date, default: undefined },
 
     // FIX-2026-07-23: partial-fill deadline decision tracking (optional, default null)
     partialDecisionAt: { type: Date, default: null },

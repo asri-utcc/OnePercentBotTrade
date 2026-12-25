@@ -613,8 +613,10 @@ function renderMessage(eventKey, p, cfg) {
       // FIX-2026-08-10: CBv5 — Support Zone broken (lowerKC + deepest pivot low + bearish + volume spike)
       //   - HYBRID mode: bot stays enabled, blocks S1 BUY until cooldown expires
       //   - independent of cbVersion enum (works alongside CBv2 or CBv3)
+      //   FIX-2026-12-26: trader sends deepestLow/lastLower already toFixed()'d (strings) —
+      //   calling .toFixed on them threw and the whole alert was dropped. Coerce first.
       case 'cbv5PanicClose':
-        return `💎 CBv5 panic-sell (Support Zone broken) — ปิดทุก position + cooldown BUY\nBot: ${p.botName}\nSymbol: ${p.symbol} (${p.timeframe || '?'})\nLowerKC break + ทลาย deepest pivot low (${p.deepestLow != null ? p.deepestLow.toFixed(6) : '?'}) + ${p.isBearish ? 'bearish' : 'wick'} + ${p.isHighVolume ? 'volume spike' : 'normal vol'} → โครงสร้าง support พัง\nClosed: ${p.closedCount} ไม้\nCooldown: ${p.lockHours || '?'} ชั่วโมง (until ${p.lockedUntil || '?'})\nLowerKC: ${p.lastLower != null ? p.lastLower.toFixed(6) : '?'}\n\n⏸ บอทยัง enable + Auto-pause/resume ยังทำงานปกติ — แค่กั้น S1 BUY ระหว่าง cooldown\n📌 Manual clear cooldown: POST /api/bots/<id>/unlock-cbv2`;
+        return `💎 CBv5 panic-sell (Support Zone broken) — ปิดทุก position + cooldown BUY\nBot: ${p.botName}\nSymbol: ${p.symbol} (${p.timeframe || '?'})\nLowerKC break + ทลาย deepest pivot low (${Number.isFinite(Number(p.deepestLow)) && p.deepestLow != null ? Number(p.deepestLow).toFixed(6) : '?'}) + ${p.isBearish ? 'bearish' : 'wick'} + ${p.isHighVolume ? 'volume spike' : 'normal vol'} → โครงสร้าง support พัง\nClosed: ${p.closedCount} ไม้\nCooldown: ${p.lockHours || '?'} ชั่วโมง (until ${p.lockedUntil || '?'})\nLowerKC: ${Number.isFinite(Number(p.lastLower)) && p.lastLower != null ? Number(p.lastLower).toFixed(6) : '?'}\n\n⏸ บอทยัง enable + Auto-pause/resume ยังทำงานปกติ — แค่กั้น S1 BUY ระหว่าง cooldown\n📌 Manual clear cooldown: POST /api/bots/<id>/unlock-cbv2`;
       // FIX-2026-08-08: Feature #1 — Dynamic Position Sizing resize (size changed)
       //   - reason: '3-wins' | '2-wins-2pct' | 'loss' (ตัวเลขเปลี่ยนตาม config)
       //   - before/after show current USDT size
@@ -1892,4 +1894,6 @@ module.exports = {
   invalidateBnbBalanceCache,
   // 2026-09-02: shareCard → Telegram photo upload (multipart/form-data)
   sendTelegramPhoto,
+  // FIX-2026-12-26: exposed for template tests
+  renderMessage,
 };

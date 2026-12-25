@@ -50,13 +50,30 @@ async function checkBelowMinNotional(symbol, qty, price = null) {
  * Atomically move a dust 'holding' trade to 'waiting_sell_recovery'.
  * @returns {Promise<boolean>} true when this call performed the transition
  */
+// FIX-2026-12-26: WSR re-places the SELL at waitingTargetPrice — without it the trade is
+//   skipped as 'no_target' forever. Use the trade's own TP (in-memory doc first, DB fallback).
+async function resolveRecoveryTarget(trade) {
+  const fromDoc = Number(trade.targetSellPrice);
+  if (fromDoc > 0) return fromDoc;
+  const row = await Trade.findById(trade._id, 'targetSellPrice').lean().catch(() => null);
+  const fromDb = Number(row && row.targetSellPrice);
+  return fromDb > 0 ? fromDb : null;
+}
+
 async function parkToWaitingSellRecovery(trade, note) {
   if (!trade || !trade._id) return false;
+  const target = await resolveRecoveryTarget(trade);
+  if (!target) {
+    logger.warn({ tradeId: String(trade._id), symbol: trade.symbol },
+      'dustGuard: no targetSellPrice — parked trade will need a manual waitingTargetPrice');
+  }
   const res = await Trade.updateOne(
     { _id: trade._id, state: { $in: PARKABLE_STATES } },
     {
       $set: {
         state: 'waiting_sell_recovery',
+        waitingTargetPrice: target,
+        waitingSince: new Date(),
         error: `parked: ${note || 'below_min_notional'}`,
         holdingRetryCount: 0,
         holdingRetryParkedAt: new Date(),
@@ -75,6 +92,7 @@ async function parkToWaitingSellRecovery(trade, note) {
 
 module.exports = {
   PARKABLE_STATES,
+  resolveRecoveryTarget,
   checkBelowMinNotional,
   parkToWaitingSellRecovery,
 };
