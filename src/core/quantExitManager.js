@@ -25,18 +25,24 @@
  *        tracks high-water mark per tradeId and signals `trailing_tp_exit` on pullback >= trailPct.
  */
 
+// FIX-2026-12-26: defaults re-fit on a replay of 4,390 real trades (Jul–Dec 2026, 3m klines).
+//   - 25% of trades that later hit TP first dipped > 2.1%, 10% dipped > 5.1% → a 2.2–4.5% stop
+//     cut winners: 3.5%/12h lost −54.6 vs −38.0 with no stop (per $6 position).
+//   - a wide 10% catastrophic stop + 24h cap was the best bounded-risk policy (−34.9 → −5.5
+//     combined with the BTC EMA50 gate). The 6h bounce exit was not supported → off by default.
+//   - capitalPerTrade must leave the stopped position ≥ minNotional (5 USDT): 6 × 0.9 = 5.4.
 const DEFAULTS = Object.freeze({
   hardStopEnabled: true,
-  hardStopFallbackPct: 3.5,   // % loss if ATR unavailable
-  hardStopAtrMult: 2.5,       // 2.5 × ATR%
-  hardStopMinPct: 2.2,        // floor so normal 3m noise doesn't whipsaw
-  hardStopMaxPct: 4.5,        // strict ceiling — NEVER let a scalp bleed beyond -4.5%
+  hardStopFallbackPct: 10,    // % loss if ATR unavailable
+  hardStopAtrMult: 0,         // ATR scaling off (0 → fixed stop) — tight ATR stops tested worse
+  hardStopMinPct: 10,
+  hardStopMaxPct: 10,
 
   timeDecayEnabled: true,
   breakevenAfterHours: 2.0,   // empirical 2h hold cliff
   breakevenNetPct: 0.22,      // step-down TP target (+0.22% net above fees)
-  maxHoldBounceHours: 6.0,    // after 6h, exit on any bounce >= basisKC
-  maxHoldHardHours: 12.0,     // absolute time-stop cap (12h) — prevents multi-week bags
+  maxHoldBounceHours: 0,      // 0 = disabled (not supported by the replay)
+  maxHoldHardHours: 24.0,     // absolute time-stop cap — 8–24h tested best, 4h clearly worse
   // Safety guard: never auto-hard-stop legacy pre-upgrade zombie bags (> 72h old) unless
   // explicitly opted in — prevents shocking the wallet with sudden forced liquidation of old bags!
   skipLegacyBagsOlderThanHours: 72,
@@ -127,7 +133,7 @@ function evaluateExit({
   // 1. Hard ATR / % Stop-Loss (highest priority — stops deep drawdowns early)
   if (cfg.hardStopEnabled && lossPct > 0) {
     let effectiveStopPct = cfg.hardStopFallbackPct;
-    if (Number.isFinite(atrPct) && atrPct > 0) {
+    if (cfg.hardStopAtrMult > 0 && Number.isFinite(atrPct) && atrPct > 0) {
       effectiveStopPct = Math.max(
         cfg.hardStopMinPct,
         Math.min(cfg.hardStopMaxPct, atrPct * cfg.hardStopAtrMult),

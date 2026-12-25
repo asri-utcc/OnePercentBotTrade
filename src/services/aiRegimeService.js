@@ -137,9 +137,16 @@ class AiRegimeService {
     this._inFlight = true;
     try {
       // 1) BTCUSDT 1h klines (30 bars)
-      const rawBtc = await binanceRest.getKlines({ symbol: 'BTCUSDT', interval: '1h', limit: 30 });
+      // FIX-2026-12-26: 200 bars so EMA50 converges; drop the in-progress hour (last tuple
+      //   has closeTime > now) — the gate must match the backtest, which used closed hours only.
+      const rawBtc = await binanceRest.getKlines({ symbol: 'BTCUSDT', interval: '1h', limit: 200 });
       if (!Array.isArray(rawBtc) || rawBtc.length < 25) return this._state;
-      const closes = rawBtc.map((k) => parseFloat(k[4])).filter(Number.isFinite);
+      const nowMs = Date.now();
+      const closes = rawBtc
+        .filter((k) => !(Number(k[6]) > nowMs))
+        .map((k) => parseFloat(k[4]))
+        .filter(Number.isFinite);
+      if (closes.length < 25) return this._state;
       const last = closes[closes.length - 1];
       const prev1h = closes[closes.length - 2];
       const prev4h = closes[closes.length - 5];
@@ -151,6 +158,12 @@ class AiRegimeService {
       const ema20 = ema(closes, 20);
       const lastEma20 = ema20[ema20.length - 1];
       const btcAboveEma20 = Number.isFinite(lastEma20) ? last >= lastEma20 : true;
+      // FIX-2026-12-26: BTC 1h EMA50 trend gate — 4,390-trade replay (Jul–Dec 2026) showed S1
+      //   entries taken while BTC closed below its 1h EMA50 lost money in 5 of 6 months
+      //   (−38 → +17.9 USDT per $6 position with the gate). null = not enough bars → fail-open.
+      const ema50 = closes.length >= 100 ? ema(closes, 50) : null;
+      const lastEma50 = ema50 ? ema50[ema50.length - 1] : null;
+      const btcAboveEma50 = Number.isFinite(lastEma50) ? last >= lastEma50 : null;
 
       // Hourly log-return std dev (realized vol %)
       const rets = [];
@@ -193,6 +206,8 @@ class AiRegimeService {
         btcRet4hPct: Number(btcRet4hPct.toFixed(3)),
         btcRet24hPct: Number(btcRet24hPct.toFixed(3)),
         btcAboveEma20,
+        btcAboveEma50,
+        btcEma50: Number.isFinite(lastEma50) ? Number(lastEma50.toFixed(2)) : null,
         btcRealizedVolPct: Number(vol.toFixed(3)),
         altBreadthPosPct: Number(altBreadthPosPct.toFixed(1)),
         fundingRate,
@@ -202,6 +217,7 @@ class AiRegimeService {
       const prevId = this._state.id;
       this._state = {
         ...classified,
+        btcAboveEma50,
         metrics,
         updatedAt: new Date().toISOString(),
       };

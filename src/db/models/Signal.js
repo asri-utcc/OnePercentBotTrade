@@ -22,6 +22,11 @@ const signalSchema = new mongoose.Schema(
     outcome: { type: String, enum: SIGNAL_OUTCOMES, default: 'detected' },
     tradeId: { type: mongoose.Schema.Types.ObjectId, ref: 'Trade', default: null },
     note: { type: String, default: '' },
+    // FIX-2026-12-26: AI Layer 1 prediction snapshot (shadow or active) — retraining labels
+    aiPTp2h: { type: Number, default: null },
+    aiPDump3pct: { type: Number, default: null },
+    aiMlAction: { type: String, default: null },
+    aiMlMode: { type: String, default: null },
   },
   { timestamps: true }
 );

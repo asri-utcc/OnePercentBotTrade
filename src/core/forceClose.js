@@ -32,6 +32,7 @@ const config = require('../../config');
 const binanceRest = require('../binance/binanceRest');
 const fees = require('../binance/fees');
 const symbolInfo = require('../binance/symbolInfo');
+const dustGuard = require('./dustGuard');
 const logger = require('../utils/logger');
 const eventBus = require('../services/eventBus');
 const Bot = require('../db/models/Bot');
@@ -261,6 +262,28 @@ async function forceCloseTrade({ trade, bot = null, allowMarketSell = true, sour
     // doesn't show a misleading error.
     if (trade.state === 'sold') {
       return { ok: true, mode: 'already-sold', executedQty: 0, avgSellPrice: null, pnl: 0 };
+    }
+
+    // FIX-2026-12-26: dust guard — below minNotional a MARKET SELL can only fail (-1013).
+    //   Park 'holding' dust in waiting_sell_recovery (releases the bot slot); leave a live
+    //   TP SELL of a 'selling' trade untouched. Manual API closes (source 'api') still try.
+    if (allowMarketSell && !isDcaStack && source !== 'api') {
+      const dustQty = parseFloat(trade.buyFilledQty || trade.buyQty || 0);
+      const dust = await dustGuard.checkBelowMinNotional(trade.symbol, dustQty);
+      if (dust.below) {
+        const parked = trade.state === 'holding'
+          ? await dustGuard.parkToWaitingSellRecovery(trade,
+            `below_min_notional on ${source} (value ${dust.notional.toFixed(2)} < ${dust.minNotional})`)
+          : false;
+        return {
+          ok: false,
+          mode: parked ? 'parked-dust' : 'below-min-notional',
+          executedQty: 0,
+          avgSellPrice: null,
+          pnl: 0,
+          error: `position value ${dust.notional.toFixed(2)} < minNotional ${dust.minNotional}${parked ? ' — parked in waiting_sell_recovery' : ''}`,
+        };
+      }
     }
 
     // FIX-2026-09-24: rate-limit CB safety — don't cancel LIMIT_MAKER SELL if we can't

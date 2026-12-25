@@ -25,6 +25,7 @@ const phoneHomeMonitor = require('../admin-monitor/phoneHomeMonitor'); // FIX-20
 const licenseService = require('../services/licenseService'); // FIX-2026-08-27 Phase 3a C2: license features + max-capital gate
 const autoTiming = require('../services/autoTiming'); // FIX-2026-08-30 Phase 4: Auto-Timing (heatmap-driven entry gate)
 const roundDownCapital = require('../services/roundDownCapital'); // FIX-2026-09-02: Round-down Capital math (single source of truth)
+const dustGuard = require('./dustGuard'); // FIX-2026-12-26: park <minNotional positions in WSR
 const quantExitManager = require('./quantExitManager'); // Phase 2 (2026-12-25): Time-Decay Exit + Hard ATR Stop + Trailing TP
 const quantEntryFilter = require('./quantEntryFilter'); // Phase 2 (2026-12-25): BTC Flash-Dump Shield + Order-Flow Reversal Check
 const aiMetaFilter = require('./aiMetaFilter'); // Phase 3 (2026-12-25): AI Layer 1 LightGBM Meta-Labeling (<1ms)
@@ -2816,6 +2817,25 @@ class Trader {
       const upperStr = Number.isFinite(ctx && ctx.upperKC) ? ctx.upperKC.toFixed(6) : 'n/a';
       errNote = `${reason || 'stop_loss_upper_kc'} triggered (close=${ctx && ctx.closePrice} > upperKC=${upperStr})`;
     }
+    // FIX-2026-12-26: dust guard — a MARKET SELL below minNotional always fails (-1013 NOTIONAL)
+    //   and used to bounce the trade back to 'holding' + holding-retry spam. Park instead; a
+    //   'selling' trade keeps its live TP LIMIT order untouched.
+    if (!isStack) {
+      const dustQty = parseFloat(trade.buyFilledQty || trade.buyQty || 0);
+      const dustPx = Number(ctx && (ctx.lastClose || ctx.closePrice)) || null;
+      const dust = await dustGuard.checkBelowMinNotional(trade.symbol || this.bot.symbol, dustQty, dustPx);
+      if (dust.below) {
+        if (trade.state === 'holding') {
+          const moved = await dustGuard.parkToWaitingSellRecovery(trade,
+            `below_min_notional on ${reason} (value ${dust.notional.toFixed(2)} < ${dust.minNotional})`);
+          if (moved) await this._afterDustPark(trade);
+        } else {
+          logger.debug({ tradeId: trade._id.toString(), reason, notional: dust.notional },
+            'trader: _forceCloseTradeNow — below minNotional, keeping existing SELL');
+        }
+        return;
+      }
+    }
     const claim = await Trade.findOneAndUpdate(
       { _id: trade._id, state: { $in: ALLOWED_FROM } },
       { $set: { state: 'stopping', error: errNote } },
@@ -3998,6 +4018,37 @@ class Trader {
           return;
         }
 
+        // FIX-2026-12-26: BTC 1h EMA50 trend gate (see aiRegimeService). Only blocks when the
+        //   regime service has a definite answer (false) — null/cold start stays fail-open.
+        if (process.env.QUANT_BTC_TREND_GATE !== 'false' && regime && regime.btcAboveEma50 === false) {
+          logger.info({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            btcPrice: regime.metrics && regime.metrics.btcPrice,
+            btcEma50: regime.metrics && regime.metrics.btcEma50,
+          }, 'trader: skip BUY — BTC 1h close below EMA50 (trend gate)');
+          await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: 'btc_below_ema50_1h' });
+          return;
+        }
+
+        // FIX-2026-12-26: per-bot bag cap — positions parked in waiting_sell_recovery no longer
+        //   hold a maxTrades slot, so cap how many fresh (<14d) bags one bot may accumulate.
+        const bagCap = Number.isFinite(Number(process.env.QUANT_BAG_CAP_PER_BOT))
+          ? Number(process.env.QUANT_BAG_CAP_PER_BOT) : 2;
+        if (bagCap > 0) {
+          const recentBags = await Trade.countDocuments({
+            botId: this.bot._id,
+            state: 'waiting_sell_recovery',
+            buyFilledAt: { $gte: new Date(Date.now() - 14 * 24 * 3600 * 1000) },
+          });
+          if (recentBags >= bagCap) {
+            logger.info({ botId: this.bot._id.toString(), symbol: this.bot.symbol, recentBags, bagCap },
+              'trader: skip BUY — bot has too many recent parked bags');
+            await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: `bag_cap(${recentBags}/${bagCap})` });
+            return;
+          }
+        }
+
         // Layer 3: Autonomous Quant Supervisor per-symbol risk veto
         const symRisk = aiQuantSupervisor.getSymbolRisk(this.bot.symbol);
         if (symRisk && symRisk.blockNewBuys) {
@@ -4039,7 +4090,10 @@ class Trader {
 
         // Layer 1: Local ML Meta-Labeling (LightGBM JSON < 1ms)
         const recentKlines = klineCache.getAll(this.bot.symbol, this.bot.timeframe);
-        const mlMode = process.env.AI_ML_MODE || 'active';
+        // FIX-2026-12-26: default 'shadow' — the v1.1 model was trained on a 0.65% TP label over
+        //   ~12 days and its own OOS check raised the dump rate (6.6% → 8.4%) while dropping 45%
+        //   of signals. Predictions are still scored + stored on the signal for retraining.
+        const mlMode = process.env.AI_ML_MODE || 'shadow';
         const regimeDelta = regime && regime.id === 'BEAR_BLEED' ? 0.04
           : (regime && regime.id === 'BULL_MOMENTUM' ? -0.02 : 0);
         const ml = aiMetaFilter.scoreSignal({
@@ -4056,6 +4110,11 @@ class Trader {
           },
         });
         this._aiDecision = { ml, regime };
+        if (ml && Number.isFinite(ml.pTp2h)) {
+          Signal.updateOne({ _id: signalDoc._id }, {
+            $set: { aiPTp2h: ml.pTp2h, aiPDump3pct: ml.pDump3pct, aiMlAction: ml.action, aiMlMode: ml.mode },
+          }).catch(() => null);
+        }
         if (ml && !ml.allow) {
           logger.info({
             botId: this.bot._id.toString(),
@@ -4107,8 +4166,9 @@ class Trader {
 
       const regime = aiRegimeService.getCurrentRegime();
       const feeRate = fees.getMakerRate();
+      // FIX-2026-12-26: no regime override of the hold cap — the replay showed 4h caps (BEAR)
+      //   lose more than 8–24h; defaults in quantExitManager are the backtested values.
       const exitOpts = {
-        maxHoldHardHours: (regime && regime.maxHoldHours) || 12,
         trailingTpEnabled: !!(regime && regime.trailingTpEnabled),
       };
 
@@ -4656,7 +4716,10 @@ class Trader {
       if (!this._isDcaMode() && this.bot.dynamicSizeEnabled !== false) {
         const effective = dps.getEffective(this.bot);
         if (Number.isFinite(effective.size) && effective.size > 0) {
-          const DPS_MIN_NOTIONAL_MARGIN = 1.02; // กัน edge case ราคาขยับ/ปัดเศษ qty
+          // FIX-2026-12-26: was 1.02 — a 5.1 USDT position drops below the 5 USDT MARKET minimum
+          //   after a −2% move, so no stop could ever execute. Floor = position still ≥ minNotional
+          //   (+2%) after the 10% catastrophic stop.
+          const DPS_MIN_NOTIONAL_MARGIN = Trader.STOP_EXECUTABLE_NOTIONAL_MULT;
           let minNotionalUSDT = 0;
           try {
             const info = symbolInfo.getCached(this.bot.symbol);
@@ -4714,11 +4777,12 @@ class Trader {
         const combinedMult = Math.max(0.5, Math.min(1.4, mlMult * regMult));
         if (Math.abs(combinedMult - 1.0) > 0.01) {
           const candidate = buyNotionalUSDT * combinedMult;
-          let minNotionalFloor = 5.2;
+          // FIX-2026-12-26: floor raised from 5.2 / ×1.04 so a stopped position stays sellable
+          let minNotionalFloor = 5 * Trader.STOP_EXECUTABLE_NOTIONAL_MULT;
           try {
             const info = symbolInfo.getCached(this.bot.symbol);
             if (info && info.notional && info.notional.minNotional) {
-              minNotionalFloor = Math.max(minNotionalFloor, parseFloat(info.notional.minNotional.toString()) * 1.04);
+              minNotionalFloor = Math.max(minNotionalFloor, parseFloat(info.notional.minNotional.toString()) * Trader.STOP_EXECUTABLE_NOTIONAL_MULT);
             }
           } catch (_) {}
           if (candidate >= minNotionalFloor) {
@@ -7059,8 +7123,34 @@ class Trader {
 
   // FIX-2026-11-19: park a stranded trade — stays 'holding', reconcile re-arms after cooldown.
   //   Telegram alert latched to once per HOLDING_RETRY_ALERT_LATCH_MS per trade.
+  // FIX-2026-12-26: after a dust park, release the bot slot so new signals can trade
+  async _afterDustPark(trade) {
+    this._unregisterTrade(trade);
+    if (this.currentTrade && this.currentTrade._id.toString() === trade._id.toString()) {
+      this.currentTrade = null;
+    }
+    const stillOpen = await Trade.countDocuments({
+      botId: this.bot._id,
+      state: { $in: ['placed', 'filled', 'holding', 'selling', 'stopping'] },
+    }).catch(() => 1);
+    if (stillOpen === 0) {
+      await Bot.updateOne({ _id: this.bot._id }, { status: 'idle' }).catch(() => null);
+      eventBus.emit('bot:status', { botId: this.bot._id, status: 'idle' });
+    }
+    eventBus.emit('trade:update', { tradeId: trade._id, botId: this.bot._id, state: 'waiting_sell_recovery', reason: null, reasonDetail: null });
+  }
+
   async _parkHoldingRetry(trade, reason, note) {
     const now = new Date();
+    if (reason === 'below_min_notional') {
+      const moved = await dustGuard.parkToWaitingSellRecovery(trade, 'below_min_notional (holding retry)');
+      if (moved) {
+        await this._afterDustPark(trade);
+        eventBus.emit('insufficient:balance', { botId: this.bot._id, symbol: this.bot.symbol,
+          note: `${note} → moved to waiting_sell_recovery (TP LIMIT re-placed when price recovers)` });
+        return;
+      }
+    }
     const prev = await Trade.findOneAndUpdate(
       { _id: trade._id, state: 'holding' },
       { $set: { error: `stuck: ${reason}`, holdingRetryCount: 0, holdingRetryParkedAt: now } },
@@ -7075,6 +7165,13 @@ class Trader {
     await Trade.updateOne({ _id: trade._id }, { $set: { holdingRetryAlertedAt: now } }).catch(() => null);
     logger.warn({ tradeId: String(trade._id), reason }, 'trader: holding retry parked');
     eventBus.emit('insufficient:balance', { botId: this.bot._id, symbol: this.bot.symbol, note });
+  }
+
+  // FIX-2026-12-26: min BUY notional multiple of minNotional so that after the quant hard stop
+  //   (10%) the position is still ≥ minNotional + 2% → 1.02 / 0.90 ≈ 1.1333 (5 USDT → 5.67).
+  static get STOP_EXECUTABLE_NOTIONAL_MULT() {
+    const stopPct = Number(quantExitManager.DEFAULTS.hardStopMaxPct) || 10;
+    return 1.02 / (1 - Math.min(50, stopPct) / 100);
   }
 
   // Binance rejects that a MARKET retry cannot fix until the market moves
@@ -8390,6 +8487,10 @@ class Trader {
         botId: this.bot._id,
         state: { $in: ['placed', 'filled', 'holding', 'selling'] },
       }).lean();
+      // FIX-2026-12-26: parked waiting_sell_recovery bags hold free coins by design — count them
+      //   as expected so they are not reported as orphans on every reconcile.
+      const parkedWsr = await Trade.find({ botId: this.bot._id, state: 'waiting_sell_recovery' })
+        .select({ buyQty: 1, buyFilledQty: 1 }).lean().catch(() => []);
 
       // ใช้ active ตัวล่าสุดสำหรับ partial-fill watch (back-compat)
       const active = allActive.length > 0
@@ -8405,6 +8506,9 @@ class Trader {
         if ((t.state === 'filled' || t.state === 'holding') && t.buyQty) {
           expectedFreeFromActive += parseFloat(t.buyQty) - (parseFloat(t.sellQty) || 0);
         }
+      }
+      for (const t of parkedWsr) {
+        expectedFreeFromActive += parseFloat(t.buyFilledQty || t.buyQty || 0) || 0;
       }
 
       // ถ้า free qty มากกว่า 0 และไม่มี active trade → อาจเป็น orphan

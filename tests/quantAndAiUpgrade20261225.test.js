@@ -94,15 +94,43 @@ describe('Quant Exit Manager (Time-Decay + Hard Stop + Trailing TP)', () => {
 
   beforeEach(() => quantExitManager._resetTrailingState());
 
-  test('triggers quant_hard_stop when loss >= effective ATR stop', () => {
-    const r = quantExitManager.evaluateExit({
+  test('default hard stop is a fixed 10% catastrophic stop (2026-12-26 replay re-fit)', () => {
+    const shallow = quantExitManager.evaluateExit({
       trade: { _id: 't1', buyPrice: 100, buyFilledAt: new Date(NOW - 0.5 * HOUR), targetSellPrice: 101 },
-      closePrice: 96.0, // -4.0%
-      atrPct: 1.2,      // 2.5 * 1.2 = 3.0% stop
+      closePrice: 96.0, // -4.0% — was stopped by the old 2.2–4.5% ATR stop
+      atrPct: 1.2,
       nowMs: NOW,
+    });
+    expect(shallow.action).toBe('hold');
+    const deep = quantExitManager.evaluateExit({
+      trade: { _id: 't1b', buyPrice: 100, buyFilledAt: new Date(NOW - 0.5 * HOUR), targetSellPrice: 101 },
+      closePrice: 89.9, // -10.1%
+      atrPct: 1.2,
+      nowMs: NOW,
+    });
+    expect(deep.action).toBe('force_close');
+    expect(deep.reason).toBe('quant_hard_stop');
+  });
+
+  test('ATR-scaled stop still available when opted in', () => {
+    const r = quantExitManager.evaluateExit({
+      trade: { _id: 't1c', buyPrice: 100, buyFilledAt: new Date(NOW - 0.5 * HOUR), targetSellPrice: 101 },
+      closePrice: 96.0,
+      atrPct: 1.2,
+      nowMs: NOW,
+      options: { hardStopAtrMult: 2.5, hardStopMinPct: 2.2, hardStopMaxPct: 4.5 },
     });
     expect(r.action).toBe('force_close');
     expect(r.reason).toBe('quant_hard_stop');
+  });
+
+  test('hard time cap defaults to 24h', () => {
+    const t = { _id: 't5', buyPrice: 100, targetSellPrice: 101 };
+    const at20 = quantExitManager.evaluateExit({ trade: { ...t, buyFilledAt: new Date(NOW - 20 * HOUR) }, closePrice: 99, nowMs: NOW });
+    expect(at20.reason).not.toBe('quant_time_stop_hard');
+    const at25 = quantExitManager.evaluateExit({ trade: { ...t, buyFilledAt: new Date(NOW - 25 * HOUR) }, closePrice: 99, nowMs: NOW });
+    expect(at25.action).toBe('force_close');
+    expect(at25.reason).toBe('quant_time_stop_hard');
   });
 
   test('steps down TP to breakeven after 2h hold cliff', () => {
@@ -118,14 +146,16 @@ describe('Quant Exit Manager (Time-Decay + Hard Stop + Trailing TP)', () => {
     expect(r.newTargetPrice).toBeCloseTo(100.42, 2);
   });
 
-  test('triggers bounce exit after 6h when close >= basisKC', () => {
-    const r = quantExitManager.evaluateExit({
+  test('bounce exit is off by default and fires when opted in', () => {
+    const args = {
       trade: { _id: 't3', buyPrice: 100, buyFilledAt: new Date(NOW - 7 * HOUR), targetSellPrice: 101.0 },
       closePrice: 99.2,
       basisKC: 99.0,
       atrPct: 1.5,
       nowMs: NOW,
-    });
+    };
+    expect(quantExitManager.evaluateExit(args).reason).not.toBe('quant_time_stop_bounce');
+    const r = quantExitManager.evaluateExit({ ...args, options: { maxHoldBounceHours: 6 } });
     expect(r.action).toBe('force_close');
     expect(r.reason).toBe('quant_time_stop_bounce');
   });

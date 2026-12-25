@@ -71,14 +71,17 @@ function evaluateBtcDumpFromKlines(rawKlines, opts = {}) {
   }
 
   const last = closes[closes.length - 1];
+  const prev5m = closes[closes.length - 2];
   const prev15m = closes[closes.length - 4]; // 3 × 5m = 15m
   const prev1h = closes[closes.length - 13]; // 12 × 5m = 60m
   const ret15mPct = prev15m > 0 ? ((last - prev15m) / prev15m) * 100 : 0;
   const ret1hPct = prev1h > 0 ? ((last - prev1h) / prev1h) * 100 : 0;
   const rsi14 = computeRsi(closes, 14);
 
+  // FIX-2026-12-26: ret5mPct feeds aiMetaFilter's btcRet5mPct (was always 0 live vs real in training)
   const metrics = {
     btcPrice: last,
+    ret5mPct: prev5m > 0 ? Number((((last - prev5m) / prev5m) * 100).toFixed(3)) : 0,
     ret15mPct: Number(ret15mPct.toFixed(3)),
     ret1hPct: Number(ret1hPct.toFixed(3)),
     rsi5m14: rsi14 != null ? Number(rsi14.toFixed(2)) : null,
@@ -118,7 +121,9 @@ async function checkBtcFlashDump(binanceRest, opts = {}) {
   }
   try {
     const raw = await binanceRest.getKlines({ symbol: 'BTCUSDT', interval: '5m', limit: 30 });
-    const evaluated = evaluateBtcDumpFromKlines(raw, opts);
+    // FIX-2026-12-26: closed candles only (the last tuple is the in-progress 5m bar)
+    const closed = Array.isArray(raw) ? raw.filter((k) => !(Array.isArray(k) && Number(k[6]) > now)) : raw;
+    const evaluated = evaluateBtcDumpFromKlines(closed, opts);
     _btcCache.fetchedAt = now;
     _btcCache.result = evaluated;
     if (evaluated.blocked) {
