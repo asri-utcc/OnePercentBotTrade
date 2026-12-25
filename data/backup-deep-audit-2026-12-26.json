@@ -1,0 +1,172 @@
+{
+  "backedUpAt": "2026-12-25T18:26:40.650Z",
+  "bots": [
+    {
+      "_id": "6a950d96f9dedb8ff422a808",
+      "symbol": "0GUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6af5ee38a7b0419be56e41f5",
+      "symbol": "BARDUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6b2e011beb5f4cf296ecf852",
+      "symbol": "FRAXUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6abca7661ec2df5063f48b8b",
+      "symbol": "INITUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6a9c2c14cd861313c5e40206",
+      "symbol": "MARSCOINUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6a892be1bb2029eb4b6eff32",
+      "symbol": "OPUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6a97ff00c9e009aad93cbbef",
+      "symbol": "SOPHUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6a890fc3bb2029eb4b6da32f",
+      "symbol": "STRKUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6ab8912b750d8b7f1be024fd",
+      "symbol": "WUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6a87f2ef5857369e1ac3a294",
+      "symbol": "XPLUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    },
+    {
+      "_id": "6a6983fd1d4ddafaa2956ee9",
+      "symbol": "ZILUSDT",
+      "capitalPerTrade": 5.1,
+      "roundDownCapitalMin": 5.5,
+      "autoArmAgeHours": 6,
+      "autoArmLossPct": 5,
+      "auv2MinAgeHours": 12
+    }
+  ],
+  "parkedTrades": [
+    {
+      "_id": "6aa002997b88fd881ea42914",
+      "symbol": "SOPHUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6abca3b5475bf9c962621d1d",
+      "symbol": "MARSCOINUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6abce0711ec2df5063f4b746",
+      "symbol": "0GUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6abfde248c5c385c60b53af8",
+      "symbol": "XPLUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6ad8ec055ed9ae324390aea7",
+      "symbol": "WUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6ae56bf89d69054d7fed1b45",
+      "symbol": "OPUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6ae6f39cc75486faf55f3aee",
+      "symbol": "BEAMXUSDT",
+      "state": "holding",
+      "error": ""
+    },
+    {
+      "_id": "6af04c58b3f83f4f543d8ec4",
+      "symbol": "ONEUSDT",
+      "state": "holding",
+      "error": ""
+    },
+    {
+      "_id": "6af73bbca83bbf128958bdb4",
+      "symbol": "BARDUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6aff0a116501bf38e203e3f9",
+      "symbol": "0GUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    },
+    {
+      "_id": "6b11f59e4bc8912bc6b147dd",
+      "symbol": "WUSDT",
+      "state": "holding",
+      "error": "stuck: below_min_notional"
+    }
+  ]
+}
