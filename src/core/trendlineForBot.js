@@ -138,10 +138,17 @@ async function mapWithConcurrency(items, limit, mapper) {
   return out;
 }
 
-// FIX-2026-08-03: manual cache invalidation (e.g., after timeframe change in Master Config)
+// FIX-2026-08-03 + FIX-2026-12-25 (P2 audit): manual cache invalidation
+//   Previously checked startsWith(`${sym}|${tf}|`) with trailing '|' which never matched cacheKey(`${sym}|${tf}`).
 function invalidate(symbol, timeframe) {
+  const sym = String(symbol || '').toUpperCase();
+  if (timeframe != null && timeframe !== '') {
+    cache.delete(cacheKey(sym, timeframe));
+    return;
+  }
+  const prefix = `${sym}|`;
   for (const key of cache.keys()) {
-    if (key.startsWith(`${String(symbol || '').toUpperCase()}|${timeframe}|`)) cache.delete(key);
+    if (key.startsWith(prefix)) cache.delete(key);
   }
 }
 

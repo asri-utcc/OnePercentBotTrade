@@ -460,14 +460,33 @@ function computeStats(symbol, klines, { window, tpWindow = 500, threshold }) {
   const kcMaxPct = kcWidthsW.length ? Math.max(...kcWidthsW) : 0;
   const kcAvgPct = kcWidthsW.length ? kcWidthsW.reduce((a, b) => a + b, 0) / kcWidthsW.length : 0;
 
-  // Multi-factor score
+  // FIX-2026-12-25 (Quant Upgrade): Hurst Exponent (Mean-Reversion Score) + Anti-Zombie Drawdown
+  //   - H < 0.48 indicates mean-reverting price series (ideal for S1 Keltner dip-buy)
+  //   - H > 0.55 indicates persistent one-way trending/bleeding (avoid for mean-reversion!)
+  //   - drawdownFromHighPct detects zombie coins bleeding far below their recent range high
+  const hurst = computeHurstExponent(closes);
+  const windowHigh = highs.length ? Math.max(...highs) : 0;
+  const drawdownFromHighPct = (windowHigh > 0 && lastClose > 0)
+    ? ((windowHigh - lastClose) / windowHigh) * 100
+    : 0;
+  const meanReverting = hurst != null && hurst < 0.48;
+  const isZombieBleed = drawdownFromHighPct > 45;
+
+  // Multi-factor score (trimmed p95 maxVol dampens single-wick outliers; Hurst & zombie adjust)
   const safeThr = threshold > 0 ? threshold : 0.0001;
-  const score = (
+  const sortedVol = volPcts.slice().sort((a, b) => a - b);
+  const p95Vol = sortedVol.length ? sortedVol[Math.min(sortedVol.length - 1, Math.floor(sortedVol.length * 0.95))] : maxVol;
+  let score = (
     0.4 * (avgVol / safeThr)
     + 0.3 * pctBarsAboveThreshold
     + 0.2 * (currentAtrPct / safeThr)
-    + 0.1 * (maxVol / safeThr)
+    + 0.1 * (p95Vol / safeThr)
   );
+  if (hurst != null) {
+    if (hurst < 0.45) score *= 1.15;      // reward strong mean-reversion
+    else if (hurst > 0.58) score *= 0.75; // penalize persistent one-way trend/bleed
+  }
+  if (isZombieBleed) score *= 0.50;
 
   return {
     symbol,
@@ -484,7 +503,82 @@ function computeStats(symbol, klines, { window, tpWindow = 500, threshold }) {
     lastClose,
     lastVolume: klines[klines.length - 1].volume,
     windowBars: window,
+    hurst,
+    meanReverting,
+    drawdownFromHighPct,
+    isZombieBleed,
   };
+}
+
+/**
+ * Simplified Rescaled Range (R/S) Hurst Exponent estimator on log-returns.
+ * Returns a number in [0.05, 0.95] or null if series too short (< 32 bars).
+ *   H < 0.5  → mean-reverting (ideal for Keltner dip-buy)
+ *   H ≈ 0.5  → random walk
+ *   H > 0.5  → persistent trend / bleeding
+ */
+function computeHurstExponent(closes) {
+  if (!Array.isArray(closes) || closes.length < 32) return null;
+  const rets = [];
+  for (let i = 1; i < closes.length; i += 1) {
+    const a = closes[i - 1];
+    const b = closes[i];
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) {
+      rets.push(Math.log(b / a));
+    }
+  }
+  if (rets.length < 30) return null;
+  const lags = [8, 16, 32, 64].filter((L) => L <= Math.floor(rets.length / 2));
+  if (lags.length < 2) return null;
+  const logL = [];
+  const logRS = [];
+  for (const L of lags) {
+    const numChunks = Math.floor(rets.length / L);
+    let rsSum = 0;
+    let rsCnt = 0;
+    for (let c = 0; c < numChunks; c += 1) {
+      const start = c * L;
+      let mean = 0;
+      for (let i = 0; i < L; i += 1) mean += rets[start + i];
+      mean /= L;
+      let cum = 0;
+      let minC = Infinity;
+      let maxC = -Infinity;
+      let sqSum = 0;
+      for (let i = 0; i < L; i += 1) {
+        const d = rets[start + i] - mean;
+        cum += d;
+        if (cum < minC) minC = cum;
+        if (cum > maxC) maxC = cum;
+        sqSum += d * d;
+      }
+      const std = Math.sqrt(sqSum / L);
+      const R = maxC - minC;
+      if (std > 1e-12 && R > 0) {
+        rsSum += R / std;
+        rsCnt += 1;
+      }
+    }
+    if (rsCnt > 0) {
+      logL.push(Math.log(L));
+      logRS.push(Math.log(rsSum / rsCnt));
+    }
+  }
+  if (logL.length < 2) return null;
+  // OLS slope of log(R/S) vs log(L)
+  const n = logL.length;
+  const meanX = logL.reduce((a, b) => a + b, 0) / n;
+  const meanY = logRS.reduce((a, b) => a + b, 0) / n;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dx = logL[i] - meanX;
+    num += dx * (logRS[i] - meanY);
+    den += dx * dx;
+  }
+  if (den <= 1e-12) return null;
+  const H = num / den;
+  return Number.isFinite(H) ? Number(Math.max(0.05, Math.min(0.95, H)).toFixed(4)) : null;
 }
 
 /**
@@ -511,6 +605,7 @@ async function mapWithConcurrency(items, limit, mapper) {
 module.exports = {
   scanUniverse,
   computeStats,
+  computeHurstExponent,
   classifyTrend,
   computeTrend,
   mapWithConcurrency,

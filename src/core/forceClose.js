@@ -291,6 +291,26 @@ async function forceCloseTrade({ trade, bot = null, allowMarketSell = true, sour
       logger.warn({ ...logCtx, err: cbErr.message }, 'forceClose: CB state check failed (proceeding)');
     }
 
+    // FIX-2026-12-25 (P0 audit): atomic claim state='stopping' BEFORE cancel + MARKET SELL
+    //   - Prevents concurrent forceCloseTrade calls (e.g. watchdog + manual/trader) from both
+    //     passing trade.state!=='sold', cancelling SELL, and firing duplicate MARKET SELLs.
+    //   - Uses Trade.updateOne (consistent with FORCE_OPEN_STATES excluding 'stopping').
+    const prevState = trade.state;
+    const CLAIM_STATES = FORCE_OPEN_STATES.filter((s) => s !== 'stopping');
+    const claimUpd = await Trade.updateOne(
+      { _id: trade._id, state: { $in: CLAIM_STATES } },
+      { $set: { state: 'stopping' } }
+    );
+    if (!claimUpd || claimUpd.modifiedCount === 0) {
+      logger.info({ ...logCtx, prevState }, 'forceClose: atomic claim lost (already stopping or sold) — no-op');
+      return { ok: true, mode: 'already-stopping-or-sold', executedQty: 0, avgSellPrice: null, pnl: 0 };
+    }
+    const restorePrevState = async () => {
+      if (prevState && prevState !== 'stopping') {
+        await Trade.updateOne({ _id: trade._id, state: 'stopping' }, { $set: { state: prevState } }).catch(() => {});
+      }
+    };
+
     // Cancel any live SELL before attempting MARKET to avoid double-selling.
     const cancel = await cancelSellOrderIfAny(trade);
     if (cancel.error) {
@@ -331,6 +351,7 @@ async function forceCloseTrade({ trade, bot = null, allowMarketSell = true, sour
       // FIX-2026-11-19: never fall back to the whole free balance — it belongs to every trade on the symbol
       const ownQty = isDcaStack ? stackTotalQty : (parseFloat(trade.buyFilledQty) || parseFloat(trade.buyQty) || 0);
       if (!(ownQty > 0)) {
+        await restorePrevState();
         logger.error({ ...logCtx, freeQty: resolved.freeQty }, 'forceClose: trade has no buy qty — refusing MARKET SELL (would sell other trades\' coins)');
         return { ok: false, mode: 'none', executedQty: 0, avgSellPrice: null, pnl: 0, error: 'trade has no buyQty — refusing to sell whole balance' };
       }
@@ -382,6 +403,7 @@ async function forceCloseTrade({ trade, bot = null, allowMarketSell = true, sour
 
       const placed = await placeMarketSell(tradeSymbol, marketSellQty, 'fc');
       if (!placed.ok) {
+        await restorePrevState();
         return { ok: false, mode: 'market-failed', executedQty: 0, avgSellPrice: null, pnl: 0, error: JSON.stringify(placed.error) };
       }
       const resp = placed.resp;

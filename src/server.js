@@ -24,6 +24,8 @@ const autoReserve = require('./services/autoReserve'); // FIX-2026-08-24: auto r
 const autoTiming = require('./services/autoTiming'); // FIX-2026-08-30 Phase 4: Auto-Timing (heatmap-driven entry gate)
 const btcTrendMonitor = require('./services/btcTrendMonitor'); // FIX-2026-09-21: BTC Trend Pattern global monitor (BTCUSDT 1h)
 const autoReserveBtcDriven = require('./services/autoReserveBtcDriven'); // FIX-2026-09-21: BTC-driven autoReserve preset
+const aiRegimeService = require('./services/aiRegimeService'); // Phase 3 (2026-12-25): AI Layer 2 4-State Market Regime
+const aiQuantSupervisor = require('./services/aiQuantSupervisor'); // Phase 4 (2026-12-25): AI Layer 3 Autonomous Quant Supervisor
 const adminMonitor = require('./admin-monitor'); // FIX-2026-08-26: OnePercentBot-Admin heartbeat + command listener
 const eventBus = require('./services/eventBus');
 const consent = require('./consent'); // FIX-2026-08-26 Phase 2c: first-run consent gate (3 sections + admin DB + local file)
@@ -356,6 +358,11 @@ async function main() {
   autoUnderwaterV2.start();
   await sleep(SUBSYSTEM_STAGGER_MS);
 
+  // Phase 3 & 4 (2026-12-25): Start AI Layer 2 Regime Classifier + AI Layer 3 Quant Supervisor
+  try { aiRegimeService.start(); } catch (err) { logger.warn({ err: err.message }, 'aiRegimeService start failed (non-fatal)'); }
+  try { aiQuantSupervisor.start(); } catch (err) { logger.warn({ err: err.message }, 'aiQuantSupervisor start failed (non-fatal)'); }
+  await sleep(SUBSYSTEM_STAGGER_MS);
+
   // FIX-2026-09-17: waiting_sell_recovery — re-place SELL for recovery-injected
   //   trades that were restored with target TP above PRICE_FILTER (market × 1.20).
   //   Re-checks every 4h (configurable 1h..24h) and places LIMIT_MAKER SELL
@@ -525,6 +532,8 @@ async function main() {
     try { autoReserveBtcDriven.stop(); } catch (e) { /* ignore */ }
     try { autoTiming.stop(); } catch (e) { /* ignore */ }
     try { autoUnderwaterV2.stop(); } catch (e) { /* ignore */ }
+    try { aiRegimeService.stop(); } catch (e) { /* ignore */ }
+    try { aiQuantSupervisor.stop(); } catch (e) { /* ignore */ }
     try { waitingSellRecovery.stop(); } catch (e) { /* ignore */ }
     try { require('./services/reconcileAudit').stop(); } catch (e) { /* ignore */ }
     try { adminMonitor.stop(); } catch (e) { /* ignore */ }

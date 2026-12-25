@@ -25,6 +25,11 @@ const phoneHomeMonitor = require('../admin-monitor/phoneHomeMonitor'); // FIX-20
 const licenseService = require('../services/licenseService'); // FIX-2026-08-27 Phase 3a C2: license features + max-capital gate
 const autoTiming = require('../services/autoTiming'); // FIX-2026-08-30 Phase 4: Auto-Timing (heatmap-driven entry gate)
 const roundDownCapital = require('../services/roundDownCapital'); // FIX-2026-09-02: Round-down Capital math (single source of truth)
+const quantExitManager = require('./quantExitManager'); // Phase 2 (2026-12-25): Time-Decay Exit + Hard ATR Stop + Trailing TP
+const quantEntryFilter = require('./quantEntryFilter'); // Phase 2 (2026-12-25): BTC Flash-Dump Shield + Order-Flow Reversal Check
+const aiMetaFilter = require('./aiMetaFilter'); // Phase 3 (2026-12-25): AI Layer 1 LightGBM Meta-Labeling (<1ms)
+const aiRegimeService = require('../services/aiRegimeService'); // Phase 3 (2026-12-25): AI Layer 2 4-State Market Regime
+const aiQuantSupervisor = require('../services/aiQuantSupervisor'); // Phase 4 (2026-12-25): AI Layer 3 Autonomous Quant Supervisor
 const { slArmPartialResetFields } = require('./tradeCloseFields'); // FIX-2026-11-19 refactor: shared sold-transition resets
 const logger = require('../utils/logger');
 // FIX-2026-09-17: per-instance first-fire stagger for periodic timers
@@ -77,6 +82,11 @@ class Trader {
     this.running = false;
     this.currentTrade = null;
     this.retryCheckTimer = null;
+    // FIX-2026-12-25 (P0 audit): per-trade retry timer Map + CB 2-tick re-verification timers
+    //   - Prevents trade B from clobbering trade A's retryCheckTimer on multi-trade / DLC bots.
+    //   - Prevents CBv2/CBv3/CBv5 2-tick confirmation deadlock on 1m/3m/5m timeframes.
+    this.retryCheckTimers = new Map();
+    this._cbConfirmTimers = new Map();
     // FIX-2026-11-19: per-trade holding-retry chains (tradeId → timeout | null while in-flight)
     //   เดิมใช้ this.holdingRetryTimer ตัวเดียว → trade ที่ 2 ล้าง timer ของ trade แรก (multi-trade bots)
     //   และ reconcile re-arm ซ้อน chain เดิมทุก 5 นาที → 2+ chains ต่อ trade ยิง getAccount/SELL ซ้ำ
@@ -689,6 +699,14 @@ class Trader {
     if (this.retryCheckTimer) {
       clearTimeout(this.retryCheckTimer);
       this.retryCheckTimer = null;
+    }
+    if (this.retryCheckTimers) {
+      for (const t of this.retryCheckTimers.values()) if (t) clearTimeout(t);
+      this.retryCheckTimers.clear();
+    }
+    if (this._cbConfirmTimers) {
+      for (const t of this._cbConfirmTimers.values()) if (t) clearTimeout(t);
+      this._cbConfirmTimers.clear();
     }
     if (this.holdingRetryTimers) {
       for (const t of this.holdingRetryTimers.values()) if (t) clearTimeout(t);
@@ -1338,7 +1356,7 @@ class Trader {
         dcaTargets = await Trade.find({
           botId: this.bot._id,
           isDcaStack: true,
-          state: { $in: ['selling', 'filled', 'partial_sell_wait'] },
+          state: { $in: ['selling', 'filled', 'holding', 'partial_sell_wait'] },
           useStopLossOnUKC: true,
           ...dcaLossFilter,
         }).lean();
@@ -1401,7 +1419,7 @@ class Trader {
     try {
       targets = await Trade.find({
         botId: this.bot._id,
-        state: 'selling',
+        state: { $in: ['selling', 'holding'] },
         useStopLossOnUKC: true,
         ...lossFilter,
       }).lean();
@@ -1775,6 +1793,7 @@ class Trader {
           fingerprint,
           reason: 'confirmation_pending',
         }, 'trader: cbv2 pattern matched but confirmation pending — skipping force-close');
+        this._scheduleCbConfirmRecheck('v2', candle);
         return;
       }
 
@@ -2072,6 +2091,7 @@ class Trader {
           fingerprint,
           reason: 'confirmation_pending',
         }, 'trader: cbv3 pattern matched but confirmation pending — skipping force-close');
+        this._scheduleCbConfirmRecheck('v3', candle);
         return;
       }
 
@@ -2415,6 +2435,7 @@ class Trader {
           fingerprint,
           reason: 'confirmation_pending',
         }, 'trader: cbv5 pattern matched but confirmation pending — skipping force-close');
+        this._scheduleCbConfirmRecheck('v5', candle);
         return;
       }
 
@@ -2609,6 +2630,11 @@ class Trader {
         this.bot.cbv3LockedUntil = null;
         this.bot.cbv3LockReason = null;
         this.bot.cbv3LastFiredAt = null;
+        // FIX-2026-12-25 (P1 audit): also clear in-memory CB firedAt latches so placeBuy
+        //   isn't blocked by stale in-memory timers after cbAutoUnlock clears DB lock.
+        this._cbv2FiredAt = 0;
+        this._cbv3FiredAt = 0;
+        this._cbv5FiredAt = 0;
         logger.info({
           botId: this.bot._id.toString(),
           signalsFound: unlockResult.signalsFound,
@@ -2781,10 +2807,14 @@ class Trader {
     let errNote;
     if (isStack) {
       errNote = `dca_stack_force_close triggered (reason=${reason}, stackBep=${parseFloat(trade.stackBep || 0).toFixed(6)})`;
-    } else if (reason === 'cb_panic') {
-      errNote = `cb_panic_sell triggered (close=${ctx.lastClose} < lowerKC=${ctx.lastLower.toFixed(6)})`;
+    } else if (reason === 'cb_panic' || reason === 'cbv2_panic' || reason === 'cbv3_panic' || reason === 'cbv5_panic') {
+      const lowerStr = Number.isFinite(ctx && ctx.lastLower) ? ctx.lastLower.toFixed(6) : 'n/a';
+      errNote = `${reason} triggered (close=${ctx && ctx.lastClose} < lowerKC=${lowerStr})`;
+    } else if (typeof reason === 'string' && reason.startsWith('quant_')) {
+      errNote = (ctx && ctx.detail) || `${reason} triggered (close=${ctx && ctx.lastClose})`;
     } else {
-      errNote = `stop_loss_upper_kc triggered (close=${ctx.closePrice} > upperKC=${ctx.upperKC.toFixed(6)})`;
+      const upperStr = Number.isFinite(ctx && ctx.upperKC) ? ctx.upperKC.toFixed(6) : 'n/a';
+      errNote = `${reason || 'stop_loss_upper_kc'} triggered (close=${ctx && ctx.closePrice} > upperKC=${upperStr})`;
     }
     const claim = await Trade.findOneAndUpdate(
       { _id: trade._id, state: { $in: ALLOWED_FROM } },
@@ -3036,8 +3066,8 @@ class Trader {
     // FIX-2026-08-03 (B6): for DCA stacks, also accept state='filled' (SELL placed path post-mirror,
     //   pre-cancel/replace) so SL-UKC can still trigger against stacks that have BUY but no SELL yet
     const claimPredicate = isStack
-      ? { _id: trade._id, state: { $in: ['selling', 'filled', 'partial_sell_wait'] } }
-      : { _id: trade._id, state: 'selling' };
+      ? { _id: trade._id, state: { $in: ['selling', 'filled', 'holding', 'partial_sell_wait'] } }
+      : { _id: trade._id, state: { $in: ['selling', 'holding'] } };
     const claim = await Trade.findOneAndUpdate(
       claimPredicate,
       {
@@ -3483,6 +3513,8 @@ class Trader {
         // stop-loss check ยังคงต้องรัน
         this._checkStopLossOnUpperKC(candle).catch((err) =>
           logger.error({ err: err.message, stack: err.stack }, 'trader: stop_loss check threw'));
+        this._checkQuantExits(candle).catch((err) =>
+          logger.debug({ err: err.message }, 'trader: quant_exit check threw'));
         return;
       }
       signal = live.signal;
@@ -3493,6 +3525,8 @@ class Trader {
       //   - run async แบบไม่ block (ถ้า throw ก็ catch ในตัวเอง)
       this._checkStopLossOnUpperKC(candle).catch((err) =>
         logger.error({ err: err.message, stack: err.stack }, 'trader: stop_loss check threw'));
+      this._checkQuantExits(candle).catch((err) =>
+        logger.debug({ err: err.message }, 'trader: quant_exit check threw'));
       return;
     }
     // FIX-2026-07-23: มี S1 signal — ก่อนจะ place BUY ให้ปิด losing position ก่อน (ถ้ามี)
@@ -3500,6 +3534,8 @@ class Trader {
     //   - ถ้าไม่มี stop-loss path → ไม่กระทบ S1 signal ปกติ
     this._checkStopLossOnUpperKC(candle).catch((err) =>
       logger.error({ err: err.message, stack: err.stack }, 'trader: stop_loss check threw'));
+    this._checkQuantExits(candle).catch((err) =>
+      logger.debug({ err: err.message }, 'trader: quant_exit check threw'));
     // FIX BUG-2026-07-31: CB panic-sell ถูกย้ายไป entry-point ของ onCandleClosed (ก่อน S1 logic)
     //   เพื่อให้ trigger ทุก candle ไม่ใช่เฉพาะตอนมี S1 signal
 
@@ -3941,7 +3977,196 @@ class Trader {
       }
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // FIX-2026-12-25 (Phase 2/3/4): Quant Entry Shield + 3-Layer AI Gate
+    //   Runs BEFORE placeBuy() — fail-open on any runtime error, disabled if
+    //   QUANT_AI_ENABLED=false or in DCA add-layer mode (Layer 2+ averaging).
+    // ═══════════════════════════════════════════════════════════════════════
+    this._aiDecision = null;
+    if (process.env.QUANT_AI_ENABLED !== 'false' && !this._isDcaMode()) {
+      try {
+        // Layer 2: Market Regime AI (CRASH_PANIC DEFCON-1 buy halt)
+        const regime = aiRegimeService.getCurrentRegime();
+        if (regime && regime.blockNewBuys) {
+          logger.warn({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            regime: regime.id,
+            reason: regime.reason,
+          }, 'trader: skip BUY — AI Layer 2 Regime DEFCON 1 (CRASH_PANIC)');
+          await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: `ai_regime_${regime.id.toLowerCase()}` });
+          return;
+        }
+
+        // Layer 3: Autonomous Quant Supervisor per-symbol risk veto
+        const symRisk = aiQuantSupervisor.getSymbolRisk(this.bot.symbol);
+        if (symRisk && symRisk.blockNewBuys) {
+          logger.warn({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            riskScore: symRisk.riskScore,
+            reasons: symRisk.reasons,
+          }, 'trader: skip BUY — AI Layer 3 Supervisor high-risk symbol veto');
+          await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: `ai_supervisor_risk_${symRisk.riskScore}` });
+          return;
+        }
+
+        // Quant Entry Shield 1: BTC Flash-Dump Shield (cached 30s, fail-open)
+        const btcCheck = await quantEntryFilter.checkBtcFlashDump(binanceRest);
+        if (btcCheck && btcCheck.blocked) {
+          logger.warn({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            reason: btcCheck.reason,
+            metrics: btcCheck.metrics,
+          }, 'trader: skip BUY — BTC Flash-Dump Shield active');
+          await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: 'btc_flash_dump_shield' });
+          return;
+        }
+
+        // Quant Entry Shield 2: Order-Flow & Candle Structure (reject pure falling knives)
+        const flowCheck = quantEntryFilter.evaluateCandleOrderFlow(candle);
+        if (flowCheck && !flowCheck.pass) {
+          logger.info({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            reason: flowCheck.reason,
+            metrics: flowCheck.metrics,
+          }, 'trader: skip BUY — Quant falling-knife order-flow rejection');
+          await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: 'quant_falling_knife' });
+          return;
+        }
+
+        // Layer 1: Local ML Meta-Labeling (LightGBM JSON < 1ms)
+        const recentKlines = klineCache.getAll(this.bot.symbol, this.bot.timeframe);
+        const mlMode = process.env.AI_ML_MODE || 'active';
+        const regimeDelta = regime && regime.id === 'BEAR_BLEED' ? 0.04
+          : (regime && regime.id === 'BULL_MOMENTUM' ? -0.02 : 0);
+        const ml = aiMetaFilter.scoreSignal({
+          klines: recentKlines,
+          basis: signal.basisKC,
+          lower: signal.lowerKC,
+          btcMetrics: btcCheck ? btcCheck.metrics : null,
+          symbol: this.bot.symbol,
+          opts: {
+            mode: mlMode,
+            regimeStrictnessDelta: regimeDelta,
+            minTpProb: regime ? regime.mlMinTpProb : 0.58,
+            maxDumpProb: regime ? regime.mlMaxDumpProb : 0.24,
+          },
+        });
+        this._aiDecision = { ml, regime };
+        if (ml && !ml.allow) {
+          logger.info({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            pTp2h: ml.pTp2h,
+            pDump3pct: ml.pDump3pct,
+            reason: ml.reason,
+            source: ml.source,
+          }, 'trader: skip BUY — AI Layer 1 ML Meta-Labeling filter');
+          await Signal.updateOne({ _id: signalDoc._id }, { outcome: 'skipped', note: `ai_ml_skip:${ml.reason}` });
+          return;
+        }
+      } catch (aiErr) {
+        logger.debug({ err: aiErr.message, botId: this.bot._id.toString() }, 'trader: Quant/AI pre-BUY gate error (fail-open)');
+      }
+    }
+
     await this.placeBuy(signalDoc, candle);
+  }
+
+  // FIX-2026-12-25 (Phase 2): Quant Exit Manager — Hard ATR Stop + 2h Time-Decay BE + Max-Hold Cap
+  async _checkQuantExits(candle) {
+    if (!this.running || !this.bot || !candle) return;
+    if (process.env.QUANT_EXIT_ENABLED === 'false') return;
+    if (this._quantExitInFlight) return;
+    this._quantExitInFlight = true;
+    try {
+      const closePrice = parseFloat(candle.close);
+      if (!Number.isFinite(closePrice) || closePrice <= 0) return;
+      const targets = await Trade.find({
+        botId: this.bot._id,
+        state: { $in: ['selling', 'holding'] },
+      }).lean();
+      if (!targets || targets.length === 0) return;
+
+      const klines = klineCache.getAll(this.bot.symbol, this.bot.timeframe);
+      let atrPct = null;
+      let basisKC = null;
+      if (Array.isArray(klines) && klines.length >= 20) {
+        const highs = klines.map((k) => k.high);
+        const lows = klines.map((k) => k.low);
+        const closes = klines.map((k) => k.close);
+        const atrArr = indicators.atr(highs, lows, closes, 14);
+        const lastAtr = atrArr[atrArr.length - 1];
+        if (Number.isFinite(lastAtr) && lastAtr > 0) atrPct = (lastAtr / closePrice) * 100;
+        const emaArr = indicators.ema(closes, 20);
+        if (Number.isFinite(emaArr[emaArr.length - 1])) basisKC = emaArr[emaArr.length - 1];
+      }
+
+      const regime = aiRegimeService.getCurrentRegime();
+      const feeRate = fees.getMakerRate();
+      const exitOpts = {
+        maxHoldHardHours: (regime && regime.maxHoldHours) || 12,
+        trailingTpEnabled: !!(regime && regime.trailingTpEnabled),
+      };
+
+      for (const t of targets) {
+        if (!this.running) break;
+        const ev = quantExitManager.evaluateExit({
+          trade: t,
+          closePrice,
+          atrPct,
+          basisKC,
+          feeRate,
+          nowMs: Date.now(),
+          options: exitOpts,
+        });
+        if (ev.action === 'force_close') {
+          logger.warn({
+            botId: this.bot._id.toString(),
+            tradeId: t._id.toString(),
+            symbol: this.bot.symbol,
+            reason: ev.reason,
+            detail: ev.detail,
+            metrics: ev.metrics,
+          }, 'trader: Quant Exit Manager triggering force-close');
+          await this._forceCloseTradeNow(t, {
+            reason: ev.reason,
+            ctx: { lastClose: closePrice, detail: ev.detail, allowProfit: true },
+          });
+          quantExitManager.clearTrailingState(t._id);
+        } else if (ev.action === 'tighten_tp' && Number.isFinite(ev.newTargetPrice)) {
+          const info = symbolInfo.getCached(this.bot.symbol);
+          const tickSize = info && info.priceFilter ? info.priceFilter.tickSize : null;
+          const roundedTarget = tickSize
+            ? symbolInfo.roundPrice(ev.newTargetPrice, tickSize).toString()
+            : ev.newTargetPrice.toFixed(8);
+          const sellQty = Number(t.sellQty || t.buyQty || 0);
+          if (sellQty > 0 && t.state === 'selling') {
+            logger.info({
+              botId: this.bot._id.toString(),
+              tradeId: t._id.toString(),
+              symbol: this.bot.symbol,
+              detail: ev.detail,
+              roundedTarget,
+            }, 'trader: Quant Time-Decay stepping down TP to breakeven');
+            await this._cancelAndReplaceSell({
+              trade: t,
+              reason: ev.reason,
+              source: 'quant_time_decay',
+              qty: sellQty,
+              newTarget: roundedTarget,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      logger.debug({ err: err.message, botId: this.bot._id.toString() }, 'trader: _checkQuantExits error');
+    } finally {
+      this._quantExitInFlight = false;
+    }
   }
 
   // ─── BUY logic ─────────────────────────────────────
@@ -4098,7 +4323,31 @@ class Trader {
           await callContext.run(this._taskName('buyCooldown'), async () => {
           try {
             const freshKlines = await binanceRest.getKlines({ symbol: this.bot.symbol, interval: this.bot.timeframe, limit: 2 });
-            const latestClosed = freshKlines && freshKlines.length > 0 ? freshKlines[freshKlines.length - 1] : null;
+            // FIX-2026-12-25 (P0 audit): binanceRest.getKlines returns Binance raw array tuples
+            //   [openTime, open, high, low, close, volume, closeTime, ...], NOT objects, and the
+            //   last element is usually the in-progress open candle (closeTime > Date.now()).
+            //   Normalize both raw tuples and object mocks, then pick the latest CLOSED candle.
+            const _normKline = (k) => {
+              if (!k) return null;
+              if (Array.isArray(k)) {
+                return {
+                  openTime: Number(k[0]),
+                  open: parseFloat(k[1]),
+                  high: parseFloat(k[2]),
+                  low: parseFloat(k[3]),
+                  close: parseFloat(k[4]),
+                  volume: parseFloat(k[5]),
+                  closeTime: Number(k[6]),
+                };
+              }
+              return k;
+            };
+            const _nowMs = Date.now();
+            const _normalized = Array.isArray(freshKlines) ? freshKlines.map(_normKline).filter(Boolean) : [];
+            const _closedOnly = _normalized.filter((c) => Number.isFinite(c.closeTime) && c.closeTime <= _nowMs);
+            const latestClosed = _closedOnly.length > 0
+              ? _closedOnly[_closedOnly.length - 1]
+              : (_normalized.length > 0 ? _normalized[_normalized.length - 1] : null);
             if (!latestClosed || latestClosed.closeTime !== signalCandleCloseTime) {
               logger.info({
                 botId: this.bot._id.toString(),
@@ -4454,6 +4703,38 @@ class Trader {
           notionalAfter: Number(buyNotionalUSDT.toFixed(4)),
           clamped: autoTimingDecision.notionalClamped,
         }, `trader: Auto-Timing notional adjusted (${autoTimingDecision.effectiveAction})`);
+      }
+
+      // FIX-2026-12-25 (Phase 3): AI Layer 1 & Layer 2 Dynamic Meta-Sizing
+      if (this._aiDecision && !this._isDcaMode()) {
+        const mlMult = (this._aiDecision.ml && Number.isFinite(this._aiDecision.ml.sizeMult))
+          ? this._aiDecision.ml.sizeMult : 1.0;
+        const regMult = (this._aiDecision.regime && Number.isFinite(this._aiDecision.regime.sizeMult))
+          ? this._aiDecision.regime.sizeMult : 1.0;
+        const combinedMult = Math.max(0.5, Math.min(1.4, mlMult * regMult));
+        if (Math.abs(combinedMult - 1.0) > 0.01) {
+          const candidate = buyNotionalUSDT * combinedMult;
+          let minNotionalFloor = 5.2;
+          try {
+            const info = symbolInfo.getCached(this.bot.symbol);
+            if (info && info.notional && info.notional.minNotional) {
+              minNotionalFloor = Math.max(minNotionalFloor, parseFloat(info.notional.minNotional.toString()) * 1.04);
+            }
+          } catch (_) {}
+          if (candidate >= minNotionalFloor) {
+            logger.info({
+              botId: this.bot._id.toString(),
+              symbol: this.bot.symbol,
+              before: Number(buyNotionalUSDT.toFixed(4)),
+              after: Number(candidate.toFixed(4)),
+              mlMult,
+              regMult,
+              pTp2h: this._aiDecision.ml && this._aiDecision.ml.pTp2h,
+              regime: this._aiDecision.regime && this._aiDecision.regime.id,
+            }, 'trader: AI Meta-Sizing adjusted notional');
+            buyNotionalUSDT = candidate;
+          }
+        }
       }
 
       // FIX-2026-08-27 Phase 3a C2: License max-capital pre-check
@@ -5052,25 +5333,58 @@ class Trader {
     }
   }
 
-  scheduleRetryCheck(candle, signalDoc) {
+  // FIX-2026-12-25 (P0 audit): schedule independent 2nd-tick re-verification for CBv2/CBv3/CBv5.
+  //   Previously, live kline:closed fired once per candleCloseTime (count=1) while watchdog ran
+  //   every ~10min — causing 1m/3m/5m bots to NEVER reach REQUIRED_CONFIRMATIONS=2 on the same candle.
+  _scheduleCbConfirmRecheck(version, candle, delayMs = 15000) {
+    if (!this.running || !candle || !candle.closeTime) return;
+    if (!this._cbConfirmTimers) this._cbConfirmTimers = new Map();
+    const key = `${version}:${candle.closeTime}`;
+    if (this._cbConfirmTimers.has(key)) return; // already scheduled
+    const timer = setTimeout(() => {
+      this._cbConfirmTimers.delete(key);
+      if (!this.running || !this.bot || !this.bot.enabled) return;
+      const run = () => {
+        if (version === 'v2') return this._checkCBv2PanicClose(candle);
+        if (version === 'v3') return this._checkCBv3PanicClose(candle);
+        if (version === 'v5') return this._checkCBv5PanicClose(candle);
+        return null;
+      };
+      Promise.resolve(run()).catch((err) => {
+        logger.warn({ botId: this.bot._id.toString(), version, err: err.message }, 'trader: cb confirm recheck failed');
+      });
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this._cbConfirmTimers.set(key, timer);
+  }
+
+  scheduleRetryCheck(candle, signalDoc, tradeArg = null) {
     if (!this.running) return;
-    if (this.retryCheckTimer) clearTimeout(this.retryCheckTimer);
+    const tradeRef = tradeArg || this.currentTrade;
+    const tid = tradeRef && tradeRef._id ? tradeRef._id.toString() : '_default';
+    if (!this.retryCheckTimers) this.retryCheckTimers = new Map();
+    const prev = this.retryCheckTimers.get(tid);
+    if (prev) clearTimeout(prev);
     // FIX-2026-10-01: Task Monitor — track retry check timer
     const retryMs = this.bot.retryTimeMin * 60 * 1000;
     this._trackTimer('retryCheck', retryMs);
     this._recordTimerFire('retryCheck');
-    this.retryCheckTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      this.retryCheckTimers.delete(tid);
+      if (this.retryCheckTimer === timer) this.retryCheckTimer = null;
       // FIX-2026-10-02: Task Monitor depth — attribute any binance API weight to retryCheck task
       callContext.run(this._taskName('retryCheck'), () => {
-        this.checkBuyOrder(signalDoc, candle);
+        this.checkBuyOrder(signalDoc, candle, tradeRef);
       });
     }, retryMs);
+    this.retryCheckTimers.set(tid, timer);
+    this.retryCheckTimer = timer;
   }
 
-  async checkBuyOrder(signalDoc, candle) {
-    if (!this.running || !this.currentTrade) return;
+  async checkBuyOrder(signalDoc, candle, tradeArg = null) {
+    const trade = tradeArg || this.currentTrade;
+    if (!this.running || !trade) return;
     try {
-      const trade = this.currentTrade;
       // FIX-2026-07-23 #3: state guard — ถ้า trade เคลื่อนผ่าน 'placed' ไปแล้ว (เช่น
       // handlePartialBuyFill ย้ายไป 'selling' หลังจาก partial fill) → อย่าทำ cancel/replace
       // เพราะ BUY อาจถูก cancel ไปแล้ว + SELL กำลัง pending อยู่ → เราจะ overwrite state='selling'
@@ -5822,11 +6136,43 @@ class Trader {
         }
       }
 
+      // FIX-2026-12-25 (P0 audit): Account for base-asset commission when useBnbForFees=false
+      //   - When Binance deducts BUY fee in base asset (not BNB), actual spendable balance is
+      //     executedQty - baseCommission (~0.999×qty). Sending full executedQty triggers -2010
+      //     insufficient balance → _emergencyMarketSell (huge realized losses).
+      let sellQtyToPlace = filledQty;
+      try {
+        const baseAsset = this.bot.symbol.replace(/USDT$|USDC$|BUSD$/, '');
+        const symCached = symbolInfo.getCached(this.bot.symbol);
+        const stepSize = symCached && symCached.lotSize && symCached.lotSize.stepSize
+          ? symCached.lotSize.stepSize : null;
+        let baseCommission = 0;
+        if (Array.isArray(order.fills)) {
+          for (const f of order.fills) {
+            if (f && f.commissionAsset === baseAsset) {
+              const c = parseFloat(f.commission);
+              if (Number.isFinite(c) && c > 0) baseCommission += c;
+            }
+          }
+        }
+        if (baseCommission > 0 && sellQtyToPlace > baseCommission) {
+          const netQty = sellQtyToPlace - baseCommission;
+          sellQtyToPlace = stepSize ? parseFloat(symbolInfo.roundQty(netQty, stepSize).toString()) : netQty;
+          logger.info({
+            tradeId: trade._id.toString(),
+            symbol: this.bot.symbol,
+            filledQty,
+            baseCommission,
+            sellQtyToPlace,
+          }, 'trader: adjusted SELL qty for base-asset BUY commission');
+        }
+      } catch (_) { /* non-fatal — fall back to filledQty */ }
+
       // FIX 1: ถ้า validation fail (เช่น tick size / min notional) → MARKET fallback
-      const validation = symbolInfo.validateOrder({ symbol: this.bot.symbol, price: sellPrice, qty: filledQty });
+      const validation = symbolInfo.validateOrder({ symbol: this.bot.symbol, price: sellPrice, qty: sellQtyToPlace });
       if (!validation.ok) {
         logger.warn({ reason: validation.reason }, 'trader: SELL validation failed → MARKET fallback');
-        const ok = await this._emergencyMarketSell(trade, filledQty, avgPrice, sellPrice, `validation: ${validation.reason}`);
+        const ok = await this._emergencyMarketSell(trade, sellQtyToPlace, avgPrice, sellPrice, `validation: ${validation.reason}`);
         if (!ok) {
           // FIX 1: schedule retry แทนการค้างเฉย ๆ
           await Trade.updateOne({ _id: trade._id }, { state: 'holding', targetSellPrice: parseFloat(sellPrice), error: validation.reason });
@@ -5838,7 +6184,7 @@ class Trader {
         reason: null,
         reasonDetail: null,
       });
-          this.scheduleHoldingRetry(trade, filledQty, avgPrice, sellPrice);
+          this.scheduleHoldingRetry(trade, sellQtyToPlace, avgPrice, sellPrice);
         }
         return;
       }
@@ -5850,23 +6196,16 @@ class Trader {
         symbol: this.bot.symbol,
         side: 'SELL',
         type: 'LIMIT_MAKER',
-        quantity: filledQty.toString(),
+        quantity: sellQtyToPlace.toString(),
         price: sellPrice,
         newClientOrderId: sellClientOrderId,
         recvWindow: config_recvWindow(),
       }).catch((err) => ({ error: binanceRest.formatBinanceError(err) }));
 
-      // FIX-2026-08-07 (ZBT 17:27 incident): retry once on -2010 "insufficient balance"
-      //   - เคสก่อนหน้า: BUY fill ตอนที่ ZBT free=0 (อีก position ของบอท lock ZBT อยู่) → Binance ยัง
-      //     ไม่ settle base asset เข้า free balance → LIMIT_MAKER SELL โดน -2010 "Account has
-      //     insufficient balance for requested action." ทันทีที่ place order
-      //   - ก่อนหน้า fix: fall through ไป _emergencyMarketSell (ตัดขาดทุนทันทีที่ราคา spot)
-      //     ทั้งที่ SELL น่าจะสำเร็จถ้ารอ Binance settle ~500ms-1s
-      //   - fix: detect -2010 + msg="insufficient balance" → รอ 750ms แล้ว retry LIMIT_MAKER
-      //     1 ครั้ง (Binance settle time ปกติ < 1s). ถ้าสำเร็จ → continue ปกติ
-      //     ถ้ายัง fail → fall through ไป _emergencyMarketSell เดิม (safe side)
-      //   - post-only rejected (-2010 "would immediately match") ไม่เข้าเงื่อนไขนี้
-      //     → fall through _emergencyMarketSell ทันที (behavior เดิม)
+      // FIX-2026-08-07 (ZBT 17:27 incident) + FIX-2026-12-25 (P0 base-asset fee clamp):
+      //   On -2010 "insufficient balance", wait 750ms for settlement AND query actual free base
+      //   balance so if Binance deducted 0.1% fee from base asset (when BNB empty / useBnbForFees=false),
+      //   we clamp sellQtyToPlace to roundQty(min(filledQty, freeBase)) instead of failing into MARKET dump.
       if (sellResp.error && sellResp.error.code === -2010
           && typeof sellResp.error.msg === 'string'
           && sellResp.error.msg.toLowerCase().includes('insufficient balance')) {
@@ -5874,15 +6213,40 @@ class Trader {
           tradeId: trade._id.toString(),
           symbol: this.bot.symbol,
           err: sellResp.error,
-        }, 'trader: SELL -2010 insufficient balance — likely Binance settlement race; waiting 750ms and retrying');
+        }, 'trader: SELL -2010 insufficient balance — waiting 750ms, checking free balance, and retrying');
         await new Promise((r) => setTimeout(r, 750));
+        try {
+          const baseAsset = this.bot.symbol.replace(/USDT$|USDC$|BUSD$/, '');
+          const acc = await binanceRest.getAccount();
+          const bal = acc && Array.isArray(acc.balances)
+            ? acc.balances.find((b) => b.asset === baseAsset) : null;
+          const freeBase = bal ? parseFloat(bal.free) : NaN;
+          if (Number.isFinite(freeBase) && freeBase > 0 && freeBase < sellQtyToPlace) {
+            const symCached = symbolInfo.getCached(this.bot.symbol);
+            const stepSize = symCached && symCached.lotSize && symCached.lotSize.stepSize
+              ? symCached.lotSize.stepSize : null;
+            const clamped = stepSize ? parseFloat(symbolInfo.roundQty(freeBase, stepSize).toString()) : freeBase;
+            if (clamped > 0) {
+              logger.info({
+                tradeId: trade._id.toString(),
+                symbol: this.bot.symbol,
+                prevQty: sellQtyToPlace,
+                freeBase,
+                clampedQty: clamped,
+              }, 'trader: clamped SELL retry qty to actual free base balance (fee-deduction safe)');
+              sellQtyToPlace = clamped;
+            }
+          }
+        } catch (balErr) {
+          logger.debug({ tradeId: trade._id.toString(), err: balErr.message }, 'trader: getAccount on -2010 retry failed (using prior qty)');
+        }
         // newClientOrderId must be unique per request — generate fresh for retry
         const retryClientOrderId = this.makeClientOrderId('sell', Date.now(), (trade.retryCount || 0) + 0.5);
         sellResp = await binanceRest.newOrder({
           symbol: this.bot.symbol,
           side: 'SELL',
           type: 'LIMIT_MAKER',
-          quantity: filledQty.toString(),
+          quantity: sellQtyToPlace.toString(),
           price: sellPrice,
           newClientOrderId: retryClientOrderId,
           recvWindow: config_recvWindow(),
@@ -5894,7 +6258,8 @@ class Trader {
             tradeId: trade._id.toString(),
             symbol: this.bot.symbol,
             orderId: sellResp.orderId,
-          }, 'trader: SELL LIMIT_MAKER retry succeeded after settlement race');
+            sellQty: sellQtyToPlace,
+          }, 'trader: SELL LIMIT_MAKER retry succeeded after settlement/fee-clamp');
         }
       }
 
@@ -5904,7 +6269,7 @@ class Trader {
           tradeId: trade._id.toString(),
         }, 'trader: SELL LIMIT_MAKER rejected → trying MARKET fallback');
 
-        const ok = await this._emergencyMarketSell(trade, filledQty, avgPrice, sellPrice,
+        const ok = await this._emergencyMarketSell(trade, sellQtyToPlace, avgPrice, sellPrice,
           `${sellResp.error.code}: ${sellResp.error.msg}`);
         if (!ok) {
           // ทั้ง LIMIT และ MARKET fail → mark holding + schedule retry
@@ -5920,7 +6285,7 @@ class Trader {
         reason: null,
         reasonDetail: null,
       });
-          this.scheduleHoldingRetry(trade, filledQty, avgPrice, sellPrice);
+          this.scheduleHoldingRetry(trade, sellQtyToPlace, avgPrice, sellPrice);
         }
         return;
       }
@@ -5960,7 +6325,7 @@ class Trader {
           sellOrderId: sellResp.orderId,
           sellClientOrderId,
           sellPrice: parseFloat(sellPrice),
-          sellQty: filledQty,
+          sellQty: sellQtyToPlace,
           sellStatus: sellResp.status,
           sellPlacedAt: new Date(),
           targetSellPrice: parseFloat(sellPrice),
@@ -6835,7 +7200,7 @@ class Trader {
           sellOrderId: sellResp.orderId,
           sellClientOrderId,
           sellPrice: parseFloat(sellPrice),
-          sellQty: filledQty,
+          sellQty: sellQtyToPlace,
           sellStatus: sellResp.status,
           targetSellPrice: parseFloat(sellPrice),
           state: 'selling',
@@ -7424,6 +7789,14 @@ class Trader {
       clearTimeout(this.retryCheckTimer);
       this.retryCheckTimer = null;
     }
+    if (this.retryCheckTimers) {
+      for (const t of this.retryCheckTimers.values()) if (t) clearTimeout(t);
+      this.retryCheckTimers.clear();
+    }
+    if (this._cbConfirmTimers) {
+      for (const t of this._cbConfirmTimers.values()) if (t) clearTimeout(t);
+      this._cbConfirmTimers.clear();
+    }
 
     logger.info({
       botId: this.bot._id.toString(),
@@ -7610,7 +7983,15 @@ class Trader {
 
     const topUpExecuted = parseFloat(topUpResp.executedQty);
     const topUpQuote = parseFloat(topUpResp.cummulativeQuoteQty);
-    const totalQty = filledQty + topUpExecuted;
+    // FIX-2026-12-25 (P2 audit): round combined totalQty to LOT_SIZE stepSize to prevent
+    //   IEEE-754 float noise (e.g. 123.40000000000001) causing -1013 LOT_SIZE reject on SELL.
+    const rawTotalQty = filledQty + topUpExecuted;
+    const topUpSymInfo = symbolInfo.getCached(this.bot.symbol);
+    const topUpStepSize = topUpSymInfo && topUpSymInfo.lotSize && topUpSymInfo.lotSize.stepSize
+      ? topUpSymInfo.lotSize.stepSize : null;
+    const totalQty = topUpStepSize
+      ? parseFloat(symbolInfo.roundQty(rawTotalQty, topUpStepSize).toString())
+      : rawTotalQty;
     const totalQuote = cumQuote + topUpQuote;
     const avgBuyPrice = totalQty > 0 ? totalQuote / totalQty : avgPrice;
 
@@ -7722,6 +8103,14 @@ class Trader {
     if (this.retryCheckTimer) {
       clearTimeout(this.retryCheckTimer);
       this.retryCheckTimer = null;
+    }
+    if (this.retryCheckTimers) {
+      for (const t of this.retryCheckTimers.values()) if (t) clearTimeout(t);
+      this.retryCheckTimers.clear();
+    }
+    if (this._cbConfirmTimers) {
+      for (const t of this._cbConfirmTimers.values()) if (t) clearTimeout(t);
+      this._cbConfirmTimers.clear();
     }
 
     logger.info({

@@ -196,6 +196,12 @@ const tradeSchema = new mongoose.Schema(
         'manual_api_synthetic',         // legacy — asset missing on exchange
         // DCA
         'dca_stack_force_close',    // FIX-2026-08-02: DCA stack force-close (user/API/bot disabled)
+        // Quant Exit Manager (Phase 2 — 2026-12-25)
+        'quant_hard_stop',          // Hard ATR / % stop-loss (prevents deep multi-week bags)
+        'quant_time_stop_hard',     // Absolute max hold time-stop cap
+        'quant_time_stop_bounce',   // Max hold bounce exit at basisKC/EMA20
+        'quant_trailing_tp',        // Trailing Take-Profit exit on momentum pullback
+        'auv2_shallow_loss',        // AUv2 shallow-loss exit
         // Misc
         'bot_disabled',             // bot disabled, forced close
         'unknown',                  // fallback (ไม่ควรเกิด — derive จาก prior state ไม่ได้)

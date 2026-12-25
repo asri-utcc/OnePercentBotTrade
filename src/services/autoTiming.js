@@ -71,6 +71,11 @@ class AutoTiming {
       openFromCell: new Map(), // key → count of currently-open positions from this cell
       tradesFromCellToday: new Map(), // key → count of BUYs filled today (local day) from this cell
     };
+    // FIX-2026-12-25 (P1 audit): track opening cell per tradeId so close decrements the
+    //   same cell where the trade opened (not the sell hour), plus auto-reset daily counter on date rollover.
+    this._tradeOpenCell = new Map();
+    this._dailyCounterDateKey = _localDateKey(Date.now());
+    this._cachedCellStats = null;
     // FIX-2026-09-01 audit H7: telemetry write throttle — per-bot state to avoid
     //   2 DB writes (Bot.updateOne + AutoTimingLog.create) on every BUY.
     //   - _lastPersistAt[botId] = last time we wrote any telemetry for this bot
@@ -109,19 +114,18 @@ class AutoTiming {
       try {
         if (!payload || !payload.tradeId) return;
         if (payload.state === 'filled' || payload.state === 'holding') {
-          // Resolve botId from payload or DB lookup; we use the payload's botId if present
           const botId = payload.botId || null;
           if (botId) {
             const bot = { _id: botId };
             const buyTs = payload.buyFilledAt ? new Date(payload.buyFilledAt).getTime() : Date.now();
-            this.bumpCounter('open', bot, buyTs);
+            this.bumpCounter('open', bot, buyTs, String(payload.tradeId));
           }
         } else if (payload.state === 'sold') {
           const botId = payload.botId || null;
           if (botId) {
             const bot = { _id: botId };
             const sellTs = payload.sellFilledAt ? new Date(payload.sellFilledAt).getTime() : Date.now();
-            this.bumpCounter('close', bot, sellTs);
+            this.bumpCounter('close', bot, sellTs, String(payload.tradeId));
           }
         }
       } catch (err) {
@@ -268,6 +272,9 @@ class AutoTiming {
         .lean();
 
       const cellMap = aggregateByCell(trades, this._config, startedAt.getTime());
+      // FIX-2026-12-25 (P1 audit): populate in-memory cell cache so hot-path decideForBot
+      //   doesn't re-scan 30 days of Trades on every single BUY tick.
+      this._cachedCellStats = cellMap;
 
       // Load Tier 2 in bulk (168 docs max — 7×24)
       const tier2Docs = await AutoTimingLifetime.find({}).lean();
@@ -546,16 +553,32 @@ class AutoTiming {
    * Update the in-memory counter for a BUY fill or a position close.
    * Called by trader.js after placeBuy() success and after SELL fill.
    */
-  bumpCounter(kind, bot, now = Date.now()) {
+  bumpCounter(kind, bot, now = Date.now(), tradeId = null) {
     if (!bot) return;
+    // FIX-2026-12-25 (P1 audit): auto-reset daily counter on local calendar date rollover
+    const todayKey = _localDateKey(now);
+    if (this._dailyCounterDateKey && this._dailyCounterDateKey !== todayKey) {
+      this.resetDailyCounters();
+      this._dailyCounterDateKey = todayKey;
+    }
     const bucket = bucketOf(now);
     const key = `${bot._id || bot.id}:${bucket.day}:${bucket.hour}`;
     if (kind === 'open') {
+      if (tradeId && this._tradeOpenCell) {
+        if (this._tradeOpenCell.has(tradeId)) return; // avoid double-counting filled + holding
+        this._tradeOpenCell.set(tradeId, key);
+        if (this._tradeOpenCell.size > 5000) {
+          const firstKey = this._tradeOpenCell.keys().next().value;
+          if (firstKey) this._tradeOpenCell.delete(firstKey);
+        }
+      }
       this._counters.openFromCell.set(key, (this._counters.openFromCell.get(key) || 0) + 1);
       this._counters.tradesFromCellToday.set(key, (this._counters.tradesFromCellToday.get(key) || 0) + 1);
     } else if (kind === 'close') {
-      const v = this._counters.openFromCell.get(key) || 0;
-      if (v > 0) this._counters.openFromCell.set(key, v - 1);
+      const targetKey = (tradeId && this._tradeOpenCell && this._tradeOpenCell.get(tradeId)) || key;
+      if (tradeId && this._tradeOpenCell) this._tradeOpenCell.delete(tradeId);
+      const v = this._counters.openFromCell.get(targetKey) || 0;
+      if (v > 0) this._counters.openFromCell.set(targetKey, v - 1);
     }
   }
 

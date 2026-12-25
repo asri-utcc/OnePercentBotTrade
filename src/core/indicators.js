@@ -24,18 +24,27 @@ function ema(values, length) {
   //   - fix: แทน non-finite ด้วย null ก่อนคำนวณ (warmup pattern มาตรฐาน)
   const v = values.map((x) => (Number.isFinite(x) ? x : null));
   if (v.some((x) => x === null)) {
-    // ถ้ามี non-finite ใน window แรก → ขยาย warmup จนกว่าจะเจอ finite ทั้ง length ตัว
-    let startIdx = 0;
-    while (startIdx < v.length && v[startIdx] === null) startIdx += 1;
-    if (v.length - startIdx < length) return out;
-    // shift window: out indices 0..startIdx+length-2 are null, then compute from startIdx+length-1
+    // FIX-2026-12-25 (P1 audit): find first contiguous run of `length` finite values
+    //   instead of assuming [startIdx..startIdx+length-1] has no nulls (null coerced to 0).
+    let runStart = -1;
+    let runLen = 0;
+    for (let i = 0; i < v.length; i += 1) {
+      if (v[i] !== null) {
+        if (runLen === 0) runStart = i;
+        runLen += 1;
+        if (runLen === length) break;
+      } else {
+        runStart = -1;
+        runLen = 0;
+      }
+    }
+    if (runLen < length) return out;
     let sum = 0;
-    for (let i = startIdx; i < startIdx + length; i += 1) sum += v[i];
+    for (let i = runStart; i < runStart + length; i += 1) sum += v[i];
     let prev = sum / length;
-    out[startIdx + length - 1] = prev;
-    for (let i = startIdx + length; i < v.length; i += 1) {
+    out[runStart + length - 1] = prev;
+    for (let i = runStart + length; i < v.length; i += 1) {
       if (v[i] === null) {
-        // skip + carry prev forward (warmup gap)
         out[i] = prev;
         continue;
       }
@@ -79,8 +88,8 @@ function trueRange(high, low, prevClose) {
 function trueRangeSeries(highs, lows, closes) {
   const tr = new Array(closes.length).fill(null);
   if (closes.length === 0) return tr;
-  // แท่งแรก: tr = high - low (ไม่มี prev close)
-  tr[0] = highs[0] - lows[0];
+  // แท่งแรก: tr = high - low (ไม่มี prev close) — FIX-2026-12-25: sanitize non-finite bar 0 to null
+  tr[0] = (Number.isFinite(highs[0]) && Number.isFinite(lows[0])) ? (highs[0] - lows[0]) : null;
   for (let i = 1; i < closes.length; i += 1) {
     tr[i] = trueRange(highs[i], lows[i], closes[i - 1]);
   }
@@ -140,23 +149,33 @@ function sma(values, length) {
   // FIX-2026-08-24 (P2 audit): sanitize non-finite inputs (NaN/undefined/null)
   //   - NaN ใน window → propagate ไป SMA → KC basis → false signal
   //   - skip + carry previous sum forward for non-finite values
+  // FIX-2026-12-25 (P1 audit): accurate rolling SMA even when internal nulls exist (no sum drift)
   const v = values.map((x) => (Number.isFinite(x) ? x : null));
   let sum = 0;
   for (let i = 0; i < length; i += 1) {
-    if (v[i] === null) return out; // เคยเจอ non-finite ใน first window → extend warmup
+    if (v[i] === null) return out;
     sum += v[i];
   }
   out[length - 1] = sum / length;
 
+  let hasInternalNull = false;
   for (let i = length; i < v.length; i += 1) {
     if (v[i] === null) {
-      // non-finite ใน window → skip + carry prev (warmup gap)
+      hasInternalNull = true;
       out[i] = out[i - 1];
       continue;
     }
-    const drop = v[i - length] === null ? 0 : v[i - length];
-    sum += v[i] - drop;
-    out[i] = sum / length;
+    if (!hasInternalNull) {
+      sum += v[i] - v[i - length];
+      out[i] = sum / length;
+    } else {
+      let s = 0;
+      let cnt = 0;
+      for (let j = i - length + 1; j <= i; j += 1) {
+        if (v[j] !== null) { s += v[j]; cnt += 1; }
+      }
+      out[i] = cnt > 0 ? s / cnt : out[i - 1];
+    }
   }
   return out;
 }
@@ -225,11 +244,15 @@ function bollingerBands(closes, length = 20, mult = 2) {
     const m = basis[i];
     if (m === null || m === undefined) continue;
     let s = 0;
+    let cnt = 0;
     for (let j = i - length + 1; j <= i; j += 1) {
+      if (!Number.isFinite(closes[j])) continue;
       const d = closes[j] - m;
       s += d * d;
+      cnt += 1;
     }
-    const sd = Math.sqrt(s / length);
+    if (cnt === 0) continue;
+    const sd = Math.sqrt(s / cnt);
     const u = m + mult * sd;
     const l = m - mult * sd;
     upper[i] = u;

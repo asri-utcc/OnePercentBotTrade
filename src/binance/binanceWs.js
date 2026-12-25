@@ -289,6 +289,7 @@ class MarketWsManager {
       low: k.l,
       close: k.c,
       volume: k.v,
+      takerBuyVolume: k.V,
       closeTime: k.T,
     };
     const isFinal = k.x === true;

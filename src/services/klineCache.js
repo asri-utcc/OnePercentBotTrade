@@ -58,6 +58,7 @@ class KlineCache {
       low: parseFloat(kline.low),
       close: parseFloat(kline.close),
       volume: parseFloat(kline.volume),
+      takerBuyVolume: kline.takerBuyVolume != null ? parseFloat(kline.takerBuyVolume) : undefined,
       closeTime: kline.closeTime,
       isClosed: isFinal,
     };
@@ -120,6 +121,7 @@ class KlineCache {
         low: parseFloat(arr[3]),
         close: parseFloat(arr[4]),
         volume: parseFloat(arr[5]),
+        takerBuyVolume: arr[9] != null ? parseFloat(arr[9]) : undefined,
         closeTime: arr[6] || (arr[0] + this.intervalMs(timeframe) - 1),
         isClosed: true,
       }));

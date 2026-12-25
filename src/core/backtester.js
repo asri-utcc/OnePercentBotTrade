@@ -81,6 +81,7 @@ async function _computeBacktestTrendline({ symbol, timeframe, fromMs, toMs, fetc
     if (!Array.isArray(upperRaw) || upperRaw.length < 50) return null;
     const upperKlines = upperRaw.map((k) => ({
       openTime: k.openTime,
+      closeTime: k.closeTime,
       open: parseFloat(k.open),
       high: parseFloat(k.high),
       low: parseFloat(k.low),
@@ -95,14 +96,17 @@ async function _computeBacktestTrendline({ symbol, timeframe, fromMs, toMs, fetc
   }
 }
 
-// FIX-2026-08-03: per-signal trendline lookup via binary search
-//   - หา rightmost upperKlines[j].openTime <= mainBarOpenTime → return upperTrendline[j]
-//   - return null ถ้า mainBarOpenTime < upperKlines[0].openTime (warmup)
+// FIX-2026-08-03 + FIX-2026-12-25 (P0 audit): per-signal trendline lookup via binary search
+//   - Avoids lookahead bias: requires upper-TF candle to be CLOSED (closeTime <= mainBarOpenTime)
+//     when closeTime is present, so a 10:03 main bar only sees the 09:00-10:00 1h bar.
 function _trendlineAt(mainBarOpenTime, upperKlines, upperTrendline) {
   let lo = 0, hi = upperKlines.length - 1, ans = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (upperKlines[mid].openTime <= mainBarOpenTime) { ans = mid; lo = mid + 1; }
+    const barTime = Number.isFinite(upperKlines[mid].closeTime)
+      ? upperKlines[mid].closeTime
+      : upperKlines[mid].openTime;
+    if (barTime <= mainBarOpenTime) { ans = mid; lo = mid + 1; }
     else { hi = mid - 1; }
   }
   if (ans < 0) return null;
@@ -122,6 +126,7 @@ async function _computeBacktestNoTrade({ symbol, timeframe, kcMult, fromMs, toMs
     if (!Array.isArray(upperRaw) || upperRaw.length < 21) return null;
     const upperKlines = upperRaw.map((k) => ({
       openTime: k.openTime,
+      closeTime: k.closeTime,
       open: parseFloat(k.open),
       high: parseFloat(k.high),
       low: parseFloat(k.low),
@@ -135,12 +140,15 @@ async function _computeBacktestNoTrade({ symbol, timeframe, kcMult, fromMs, toMs
   }
 }
 
-// FIX-2026-08-05: lookup per-bar no-trade kind for a given main bar openTime (binary search)
+// FIX-2026-08-05 + FIX-2026-12-25 (P0 audit): lookup per-bar no-trade kind without lookahead bias
 function _noTradeAt(mainBarOpenTime, upperKlines, perBar) {
   let lo = 0, hi = upperKlines.length - 1, ans = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (upperKlines[mid].openTime <= mainBarOpenTime) { ans = mid; lo = mid + 1; }
+    const barTime = Number.isFinite(upperKlines[mid].closeTime)
+      ? upperKlines[mid].closeTime
+      : upperKlines[mid].openTime;
+    if (barTime <= mainBarOpenTime) { ans = mid; lo = mid + 1; }
     else { hi = mid - 1; }
   }
   if (ans < 0) return 'none';
@@ -266,6 +274,21 @@ function simulateTrades({ klines, signals, opts }) {
   for (const sig of signals) {
     const idx = sig.index;
     const buyPrice = sig.close;
+
+    // FIX-2026-12-25 (P0 audit): Check if openStack already hit TP or SL-UKC on candles
+    //   BEFORE this signal! Previously closeOpenStack only ran once after the entire signal loop,
+    //   forcing every DCA backtest to simulate at most 1 stack total.
+    if (openStack) {
+      closeOpenStack({
+        openStack, klines, stepMs, feeRate,
+        stopLossOnUpperKC, autoArmStopLossOnUKC,
+        upperKC, maxCandleIdx: idx,
+      });
+      if (openStack.sellFilled) {
+        stacks.push(openStack);
+        openStack = null;
+      }
+    }
     const target = new Decimal(buyPrice).mul(1 + tpPercent / 100 + 2 * feeRate).toNumber();
 
     // ─── FIX-2026-08-03: Safe-trade #2 (trendline) filter ───────────────
@@ -1031,6 +1054,21 @@ async function runDcaBacktest(params) {
     const idx = sig.index;
     const buyPrice = sig.close;
 
+    // FIX-2026-12-25 (P0 audit): Check if openStack already hit TP or SL-UKC on candles
+    //   BEFORE this signal! Previously closeOpenStack only ran once after the entire signal loop,
+    //   forcing every DCA backtest to simulate at most 1 stack total.
+    if (openStack) {
+      closeOpenStack({
+        openStack, klines, stepMs, feeRate,
+        stopLossOnUpperKC, autoArmStopLossOnUKC,
+        upperKC, maxCandleIdx: idx,
+      });
+      if (openStack.sellFilled) {
+        stacks.push(openStack);
+        openStack = null;
+      }
+    }
+
     // ─── FIX-2026-08-03: Safe-trade #2 (trendline) filter ───────────────
     //   - DCA mode: filter blocks layer-add when price < LuxAlgo trendline
     //   - ⚠️ ไม่แนะนำเปิดกับ DCA (DCA intent = buy dips; filter = block dip-buys)
@@ -1374,7 +1412,10 @@ async function tryFillBuy({ klines, sigIdx, buyPrice, maxBuyWait, stepMs }) {
   const buyEnd = Math.min(klines.length, sigIdx + 1 + maxBuyWait);
   for (let j = sigIdx + 1; j < buyEnd; j += 1) {
     const c = klines[j];
-    if (c.low <= buyPrice && c.close >= buyPrice && c.volume > 0) {
+    // FIX-2026-12-25 (P0 audit): Real LIMIT_MAKER BUY fills whenever market trades through
+    //   buyPrice (c.low < buyPrice, or c.low <= buyPrice with volume) — requiring c.close >= buyPrice
+    //   created massive survivorship bias by dropping every crashing entry!
+    if ((c.low < buyPrice || (c.low <= buyPrice && c.close >= buyPrice)) && c.volume > 0) {
       const filledAtMs = stepMs > 0 ? c.openTime + Math.floor(stepMs / 2) : c.closeTime;
       return { filled: true, filledAtMs, candleIdx: j };
     }
@@ -1395,20 +1436,23 @@ function computeLayerQty(buyPrice, capitalPerTrade, stepSizeStr) {
  * Walk forward from stack's first layer fill, looking for SL-UKC or TP hit.
  * Mutates openStack: sets sellFilled, sellFilledAtMs, exitReason, exitPrice, sellCandleIdx, candlesHeld.
  */
-function closeOpenStack({ openStack, klines, stepMs, feeRate, stopLossOnUpperKC, autoArmStopLossOnUKC, upperKC }) {
-  // Start scanning from layer 1's candle (approx by layers[0].filledAtMs → candle idx)
-  // Use layers[0].filledAtMs to find the candle
+function closeOpenStack({ openStack, klines, stepMs, feeRate, stopLossOnUpperKC, autoArmStopLossOnUKC, upperKC, maxCandleIdx = null }) {
+  // Start scanning from stack's last checked candle or first layer fill
   const firstLayerAtMs = openStack.layers[0].filledAtMs;
-  let startCandleIdx = 0;
-  for (let i = 0; i < klines.length; i += 1) {
-    if (klines[i].closeTime >= firstLayerAtMs) {
-      startCandleIdx = i;
-      break;
+  let startCandleIdx = openStack._lastCheckIdx != null ? openStack._lastCheckIdx : 0;
+  if (openStack._lastCheckIdx == null) {
+    for (let i = 0; i < klines.length; i += 1) {
+      if (klines[i].closeTime >= firstLayerAtMs) {
+        startCandleIdx = i;
+        break;
+      }
     }
   }
   const armed = stopLossOnUpperKC || autoArmStopLossOnUKC;
+  const endIdx = maxCandleIdx != null ? Math.min(klines.length, maxCandleIdx) : klines.length;
 
-  for (let j = startCandleIdx + 1; j < klines.length; j += 1) {
+  for (let j = startCandleIdx + 1; j < endIdx; j += 1) {
+    openStack._lastCheckIdx = j;
     const candle = klines[j];
     const candleClose = parseFloat(candle.close);
     const candleHigh = parseFloat(candle.high);

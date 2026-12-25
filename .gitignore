@@ -37,7 +37,8 @@ data/configbackup-pre-restore-*.json
 data/update-checker-state.json
 data/update-*
 
-# FIX-2026-11-19: node core dumps (core.<pid>, ~800MB) — never commit
-core
-core.[0-9]*
+# FIX-2026-11-19 + FIX-2026-12-25: root node core dumps only (bare 'core' ignored src/core/!)
+/core
+/core.[0-9]*
 data/audit-backup-*.json
+data/backup-bot-configs-*.json

@@ -450,7 +450,17 @@ class AutoUnderwaterV2 {
         limit: KLINE_FETCH_LIMIT,
       });
       if (!Array.isArray(klines) || klines.length < 1) return null;
-      return parseFloat(klines[klines.length - 1][4]);
+      // FIX-2026-12-25 (P1 audit): prefer the latest CLOSED candle (closeTime <= now)
+      //   instead of reading the live in-progress candle whose close flickers intra-bar.
+      const nowMs = Date.now();
+      let chosen = null;
+      for (let i = klines.length - 1; i >= 0; i -= 1) {
+        const k = klines[i];
+        const ct = Array.isArray(k) ? Number(k[6]) : NaN;
+        if (!Number.isFinite(ct) || ct <= nowMs) { chosen = k; break; }
+      }
+      if (!chosen) chosen = klines[0];
+      return parseFloat(chosen[4]);
     } catch (err) {
       logger.warn({ err: err.message, symbol: stubBot.symbol, timeframe: stubBot.timeframe }, 'auv2: fetchLastClose failed');
       return null;

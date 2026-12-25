@@ -254,6 +254,39 @@ app.post('/api/app/update-dismiss', _updateAuthGate, (req, res) => {
   res.json({ ok: true });
 });
 
+// Phase 3 & 4 (2026-12-25): AI 3-Layer Quant Status & On-Demand Supervisor Endpoints
+app.get('/api/ai/status', _updateAuthGate, (req, res) => {
+  try {
+    const aiMetaFilter = require('./core/aiMetaFilter');
+    const aiRegimeService = require('./services/aiRegimeService');
+    const aiQuantSupervisor = require('./services/aiQuantSupervisor');
+    const quantEntryFilter = require('./core/quantEntryFilter');
+    res.json({
+      ok: true,
+      enabled: process.env.QUANT_AI_ENABLED !== 'false',
+      mlMode: process.env.AI_ML_MODE || 'active',
+      layer1_ml: aiMetaFilter.getModelStatus(),
+      layer2_regime: aiRegimeService.getCurrentRegime(),
+      layer3_supervisor: aiQuantSupervisor.getStatus(),
+      btcShield: quantEntryFilter.getBtcShieldStatus(),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/ai/supervisor/run', _updateAuthGate, async (req, res) => {
+  try {
+    const aiRegimeService = require('./services/aiRegimeService');
+    const aiQuantSupervisor = require('./services/aiQuantSupervisor');
+    const regime = await aiRegimeService.refresh();
+    const report = await aiQuantSupervisor.runOnce({ source: 'manual_api' });
+    res.json({ ok: true, regime, report });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.post('/api/app/apply-update', _updateAuthGate, denyIfBusy, async (req, res) => {
   // Body: { version, tarballUrl, sha256, migrations, manifestHash?, tarballBytes? }
   // Returns once phase 7 (pm2 reload) begins; the process will be terminated by

@@ -30,8 +30,17 @@ function evaluateCbCooldown(state, bot, version, nowMs) {
   const dbLastFiredKey = `cbv${num}LastFiredAt`;
   const dbLockedUntilKey = `cbv${num}LockedUntil`;
 
+  // FIX-2026-12-25 (P1 audit): Prevent Ghost CBv5 Cooldown Resurrection!
+  //   When Direction A (CBv2/CBv3 cancels CBv5) or Direction B (CBv5 absorbed into CBv2/CBv3)
+  //   clears bot.cbv5LockedUntil=null, bot.cbv5LastFiredAt is intentionally kept as an audit
+  //   timestamp. Previously, step 1 below unconditionally backfilled state._cbv5FiredAt from
+  //   bot.cbv5LastFiredAt, resurrecting a phantom CBv5 lock even after cancellation/absorption.
+  const cbv5ExplicitlyCleared = (num === 5)
+    && (bot.cbv5LockedUntil === null)
+    && (bot.cbv5LockReason === null || bot.cbv2LockedUntil != null || bot.cbv3LockedUntil != null);
+
   // 1) backfill in-memory from DB if external writer set it
-  if (state[memKey] === 0 && bot[dbLastFiredKey]) {
+  if (!cbv5ExplicitlyCleared && state[memKey] === 0 && bot[dbLastFiredKey]) {
     const dbFiredMs = new Date(bot[dbLastFiredKey]).getTime();
     if (Number.isFinite(dbFiredMs) && dbFiredMs > 0) {
       state[memKey] = dbFiredMs;

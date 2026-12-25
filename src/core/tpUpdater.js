@@ -100,11 +100,13 @@ async function computeSuggestedTpForBot(bot) {
       return { error: `insufficient klines: got ${mainKlines.length}`, ms: Date.now() - start };
     }
 
-    // 2) compute KC(20, 1.5) → Min %KC over window
+    // 2) compute KC(20, bot.kcMult || 1.5) → Min %KC over window
+    // FIX-2026-12-25 (P1 audit): use bot.kcMult instead of hardcoded 1.5 so Auto-TP matches bot's KC width
+    const kcMult = Number.isFinite(Number(bot.kcMult)) && Number(bot.kcMult) > 0 ? Number(bot.kcMult) : 1.5;
     const highs = mainKlines.map((k) => k.high);
     const lows = mainKlines.map((k) => k.low);
     const closes = mainKlines.map((k) => k.close);
-    const kc = indicators.keltnerChannel(highs, lows, closes, 20, 1.5);
+    const kc = indicators.keltnerChannel(highs, lows, closes, 20, kcMult);
     const kcWidths = kc.width.filter((w) => w != null && Number.isFinite(w));
     const kcMinPct = kcWidths.length ? Math.min(...kcWidths) : 0;
 
