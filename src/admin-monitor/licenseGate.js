@@ -47,6 +47,8 @@ const VALIDATE_RETRY_DELAYS_MS = (process.env.LICENSE_VALIDATE_RETRY_DELAYS_MS |
 
 let _botManager = null;
 let _interval = null;
+let _bootRetryTimer = null;
+let _onRestoredCallback = null;
 let _lastValidLicense = null;
 let _lastValidatedAt = null;
 
@@ -190,7 +192,43 @@ class LicenseGate {
     logger.info({ intervalMs: REVALIDATE_MS }, 'license-gate: periodic re-validation started');
   }
 
+  onRestored(fn) {
+    _onRestoredCallback = typeof fn === 'function' ? fn : null;
+  }
+
+  /**
+   * FIX-2026-12-25: Fast boot-retry loop when initial validateLicense() fails due to
+   *   transient network/Tailscale unreachable at server boot. Retries every 60s until
+   *   validated, then invokes onRestored() to bootstrap botManager automatically.
+   */
+  scheduleBootRetry(onRestoredFn, retryMs = 60000) {
+    if (typeof onRestoredFn === 'function') _onRestoredCallback = onRestoredFn;
+    if (_bootRetryTimer) return;
+    logger.warn({ retryMs }, 'license-gate: scheduling boot retry until admin reachable');
+    _bootRetryTimer = setInterval(async () => {
+      try {
+        const res = await validate({ throwOnFail: false });
+        if (res && _lastValidLicense) {
+          clearInterval(_bootRetryTimer);
+          _bootRetryTimer = null;
+          logger.info('license-gate: boot retry validated — bootstrapping botManager');
+          if (_onRestoredCallback) {
+            await _onRestoredCallback();
+          } else if (_botManager && !_botManager.running) {
+            await _botManager.start();
+          }
+        }
+      } catch (err) {
+        logger.warn({ err: err.message }, 'license-gate: boot retry error');
+      }
+    }, retryMs);
+  }
+
   stop() {
+    if (_bootRetryTimer) {
+      clearInterval(_bootRetryTimer);
+      _bootRetryTimer = null;
+    }
     if (_interval) {
       clearInterval(_interval);
       _interval = null;
@@ -201,7 +239,11 @@ class LicenseGate {
   async _tick() {
     const wasValid = !!_lastValidLicense;
     try {
-      await validate({ throwOnFail: false });
+      const res = await validate({ throwOnFail: false });
+      if (!res) {
+        // Network/admin error during periodic re-check — do not falsely treat as restored
+        return;
+      }
       // FIX-2026-08-27 Phase 3a C1: re-run anti-tamper check on license re-validate.
       //   Catches: admin newly sets License.codeHash → bot reads it next revalidate →
       //   compares current src/ manifest against it. Mismatch → antiTamper:detected.
@@ -214,10 +256,22 @@ class LicenseGate {
       } catch (e) {
         logger.warn({ err: e.message }, 'license-gate: anti-tamper re-check failed (non-fatal)');
       }
-      // If we were invalid and now valid (admin re-issued), resume
-      if (!wasValid && _botManager?.resume) {
-        logger.warn('license-gate: license restored — resuming bot');
-        _botManager.resume();
+      // If we were invalid and now valid (admin re-issued or boot retry recovered), resume/start
+      if (!wasValid) {
+        if (_bootRetryTimer) {
+          clearInterval(_bootRetryTimer);
+          _bootRetryTimer = null;
+        }
+        if (_onRestoredCallback && (!_botManager || !_botManager.running)) {
+          logger.warn('license-gate: license restored (never started) — running bootstrap');
+          await _onRestoredCallback();
+        } else if (_botManager?._paused && _botManager?.resume) {
+          logger.warn('license-gate: license restored — resuming bot');
+          await _botManager.resume();
+        } else if (_botManager && !_botManager.running && _botManager.start) {
+          logger.warn('license-gate: license restored (stopped) — starting bot');
+          await _botManager.start();
+        }
       }
     } catch (err) {
       // Treat any error as "no longer valid"

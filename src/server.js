@@ -52,24 +52,34 @@ async function main() {
     }
   });
 
+  // Also bind Docker bridge (172.17.0.1) when HOST=127.0.0.1 so Caddy container can reverse-proxy /tradebot/*
+  if (config.host === '127.0.0.1') {
+    const dockerBridgeHost = process.env.DOCKER_BRIDGE_HOST || '172.17.0.1';
+    const bridgeServer = http.createServer(app);
+    dashboardWs.attach(bridgeServer);
+    bridgeServer.on('error', (err) => {
+      logger.warn({ host: dockerBridgeHost, port: config.port, err: err.message }, 'docker bridge listener skipped (non-fatal)');
+    });
+    bridgeServer.listen(config.port, dockerBridgeHost, () => {
+      logger.info(`🐳 docker bridge listening on http://${dockerBridgeHost}:${config.port}`);
+    });
+  }
+
   // 4. Connect MongoDB in background (retry forever, doesn't block listen)
   db.connect().then(async () => {
     // FIX-2026-08-26 Phase 2c-v2: idempotent botManager.start() guard
     //   - True once botManager.start() has been called for the first time (initial start OR auto-resume)
     //   - Prevents double-start if user accepts before server.js reaches this block
     let _botManagerStarted = false;
+    let _postLicenseBootstrapped = false;
 
-    // FIX-2026-08-26: License gate — if admin-monitor enabled, validate license FIRST
-    //   - throws on missing/invalid/revoked license → botManager.start() is skipped
-    //   - no-op if ADMIN_ENABLED != 'true' (preserves default behavior)
-    try {
-      await adminMonitor.validateLicense();
-    } catch (err) {
-      logger.error({ err: err.message, code: err.code, status: err.status }, 'adminMonitor.validateLicense failed — botManager will NOT start');
-      return;
-    }
+    const licenseGate = require('./admin-monitor/licenseGate');
 
-    // FIX-2026-08-27 Phase 3a C1: Anti-tamper check — runs after license validate
+    async function bootstrapAfterLicense() {
+      if (_postLicenseBootstrapped) return;
+      _postLicenseBootstrapped = true;
+
+      // FIX-2026-08-27 Phase 3a C1: Anti-tamper check — runs after license validate
     //   - if license.codeHash set: compare SHA-256 of src/ .js files against it
     //   - on mismatch: emit antiTamper:detected event (consumed by commandListener → notify_unauthorized)
     //   - NON-FATAL: logs warn but does NOT block botManager.start() (admin already got alert via eventBus)
@@ -295,6 +305,29 @@ async function main() {
     } catch (err) {
       logger.warn({ err: err.message }, 'binanceRateLimit: startup apply failed (using default 6000)');
     }
+    } // end bootstrapAfterLicense
+
+    // Register restore hook so licenseGate recovery starts botManager if initial boot missed it
+    licenseGate.onRestored(bootstrapAfterLicense);
+
+    // FIX-2026-08-26 / FIX-2026-12-25: License gate — validate FIRST; on transient network/boot
+    //   unreachable error (status != 401/403), schedule 60s boot-retry instead of leaving
+    //   botManager permanently dead.
+    try {
+      await adminMonitor.validateLicense();
+    } catch (err) {
+      const isHardReject = err && (err.status === 401 || err.status === 403);
+      logger.error(
+        { err: err.message, code: err.code, status: err.status, willRetry: !isHardReject },
+        'adminMonitor.validateLicense failed — botManager deferred'
+      );
+      if (!isHardReject) {
+        licenseGate.scheduleBootRetry(bootstrapAfterLicense, 60000);
+      }
+      return;
+    }
+
+    await bootstrapAfterLicense();
   }).catch((err) => {
     logger.error({ err: err.message }, 'mongoDB connect ultimately failed');
   });

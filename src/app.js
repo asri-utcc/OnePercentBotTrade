@@ -4,6 +4,7 @@ const express = require('express');
 const session = require('express-session');
 const MongoStore = require('connect-mongo');
 const cookieParser = require('cookie-parser'); // 2026-08-09: Telegram Login — read tg_login_token cookie
+const fs = require('fs');
 const path = require('path');
 
 const config = require('../config');
@@ -57,12 +58,18 @@ function createApp() {
 
   app.set('trust proxy', 1);
 
+  function getForwardedPrefix(req) {
+    const raw = String(req.headers['x-forwarded-prefix'] || '').trim().replace(/\/+$/, '');
+    return /^\/[a-zA-Z0-9_-]+$/.test(raw) ? raw : '';
+  }
+
   // ─── Security headers (lightweight — ไม่ใช้ helmet เพื่อลด dependencies) ─
   app.use((req, res, next) => {
+    const prefix = getForwardedPrefix(req);
     // ป้องกัน MIME sniffing
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    // ป้องกัน clickjacking
-    res.setHeader('X-Frame-Options', 'DENY');
+    // ป้องกัน clickjacking (อนุญาต SAMEORIGIN เมื่อรันใต้ reverse proxy subpath ของ Dashboard)
+    res.setHeader('X-Frame-Options', prefix ? 'SAMEORIGIN' : 'DENY');
     // ปิด XSS filter ของ browser (แนะนำโดย OWASP — เพราะ buggy)
     res.setHeader('X-XSS-Protection', '0');
     // บอก browser ว่าเราไม่ควรถูก embed ที่อื่น (กัน referer leak)
@@ -375,9 +382,66 @@ app.post('/api/release/push-update', requireAuthOrLicenseKey, (req, res) => {
     },
   });
 
+  function buildPrefixShimScript(prefix) {
+    const P = JSON.stringify(prefix);
+    return `<script>(function(){var P=${P};window.__BASE_PATH__=P;function fix(u){if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"&&u.indexOf(P+"/")!==0&&u!==P)return P+u;return u;}var _f=window.fetch;if(_f){window.fetch=function(input,init){if(typeof input==="string")input=fix(input);else if(input&&typeof input.url==="string"){try{var parsed=new URL(input.url,location.origin);if(parsed.origin===location.origin&&parsed.pathname.indexOf(P+"/")!==0&&parsed.pathname!==P){input=new Request(P+parsed.pathname+parsed.search+parsed.hash,input);}}catch(e){}}return _f.call(this,input,init);};}var _WS=window.WebSocket;if(_WS){window.WebSocket=function(url,protocols){try{var u=new URL(url,location.href);if(u.host===location.host&&u.pathname.indexOf(P+"/")!==0){u.pathname=P+u.pathname;url=u.toString();}}catch(e){}return protocols!==undefined?new _WS(url,protocols):new _WS(url);};window.WebSocket.prototype=_WS.prototype;window.WebSocket.CONNECTING=_WS.CONNECTING;window.WebSocket.OPEN=_WS.OPEN;window.WebSocket.CLOSING=_WS.CLOSING;window.WebSocket.CLOSED=_WS.CLOSED;}document.addEventListener("click",function(ev){var a=ev.target&&ev.target.closest?ev.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href");if(h&&h.charAt(0)==="/"&&h.charAt(1)!=="/"&&h.indexOf(P+"/")!==0&&h!==P){a.setAttribute("href",P+h);}},true);})();</script>`;
+  }
+
+  function sendPrefixedStatic(req, res, next, prefix) {
+    const publicRoot = path.resolve(config.paths.public);
+    let relPath = req.path === '/' ? '/index.html' : req.path;
+    const resolved = path.resolve(publicRoot, '.' + relPath);
+    if (!resolved.startsWith(publicRoot + path.sep) && resolved !== publicRoot) {
+      return res.status(403).end();
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    if (ext !== '.html' && ext !== '.js') {
+      return serveStatic(req, res, next);
+    }
+    let targetFile = resolved;
+    if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
+      if (ext === '.html' || req.path === '/') {
+        targetFile = path.join(publicRoot, 'index.html');
+      } else {
+        return serveStatic(req, res, next);
+      }
+    }
+    let body = fs.readFileSync(targetFile, 'utf8');
+    if (targetFile.endsWith('.html')) {
+      body = body
+        .replace(/(href|src)="\/(?!\/)/g, `$1="${prefix}/`)
+        .replace(/location\.href\s*=\s*'\/(?!\/)/g, `location.href = '${prefix}/`)
+        .replace(/location\.href\s*=\s*"\/(?!\/)/g, `location.href = "${prefix}/`);
+      const shim = buildPrefixShimScript(prefix);
+      if (/<head[^>]*>/i.test(body)) {
+        body = body.replace(/<head[^>]*>/i, (m) => `${m}\n  ${shim}`);
+      } else {
+        body = shim + body;
+      }
+      if (!targetFile.endsWith('login.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+      }
+      res.type('text/html; charset=utf-8').send(body);
+      return;
+    }
+    // .js file under subpath prefix
+    body = body
+      .replace(/location\.href\s*=\s*'\/(?!\/)/g, `location.href = '${prefix}/`)
+      .replace(/location\.href\s*=\s*"\/(?!\/)/g, `location.href = "${prefix}/`)
+      .replace(/location\.href\s*=\s*`\/(?!\/)/g, `location.href = \`${prefix}/`)
+      .replace(/(href|src)="\/(?!\/)/g, `$1="${prefix}/`)
+      .replace(/(href|src)='\/(?!\/)/g, `$1='${prefix}/`)
+      .replace(/navigator\.serviceWorker\.register\(\s*['"]\/sw\.js['"]\s*\)/g, 'Promise.resolve(null)');
+    res.type('application/javascript; charset=utf-8').send(body);
+  }
+
   app.get(/^\/(?!api\/|health).*/, (req, res, next) => {
+    const prefix = getForwardedPrefix(req);
+
     // 1. Public static → serve ทันที ไม่ต้อง auth (login.html, favicon, CSS, core JS)
     if (isPublicStaticPath(req.path)) {
+      if (prefix) return sendPrefixedStatic(req, res, next, prefix);
       return serveStatic(req, res, next);
     }
 
@@ -388,12 +452,15 @@ app.post('/api/release/push-update', requireAuthOrLicenseKey, (req, res) => {
         return res.status(401).json({ error: 'Unauthorized' });
       }
       // Browser → redirect to login (เก็บ original URL ไว้ redirect กลับหลัง login)
-      const redirectTo = encodeURIComponent(req.originalUrl || req.path);
-      logger.debug({ path: req.path, ip: req.ip }, 'static: redirect to login (unauthenticated)');
-      return res.redirect(`/login.html?next=${redirectTo}`);
+      const orig = req.originalUrl || req.path;
+      const redirectTarget = prefix ? `${prefix}${orig.startsWith('/') ? orig : '/' + orig}` : orig;
+      const redirectTo = encodeURIComponent(redirectTarget);
+      logger.debug({ path: req.path, prefix, ip: req.ip }, 'static: redirect to login (unauthenticated)');
+      return res.redirect(`${prefix}/login.html?next=${redirectTo}`);
     }
 
     // 3. Authenticated → serve static. ถ้าไฟล์ไม่มี → fallback to index.html (SPA)
+    if (prefix) return sendPrefixedStatic(req, res, next, prefix);
     return serveStatic(req, res, (err) => {
       if (err && err.statusCode === 404) {
         return res.sendFile(path.join(config.paths.public, 'index.html'));

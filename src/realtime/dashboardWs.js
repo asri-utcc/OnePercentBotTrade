@@ -45,7 +45,8 @@ class DashboardWs {
   }
 
   attach(server) {
-    const wss = new WebSocket.Server({ noServer: true });
+    const isFirst = !this.wss;
+    const wss = this.wss || new WebSocket.Server({ noServer: true });
     this.wss = wss;
 
     server.on('upgrade', (req, socket, head) => {
@@ -74,6 +75,8 @@ class DashboardWs {
           socket.destroy();
         });
     });
+
+    if (!isFirst) return;
 
     wss.on('connection', (ws) => {
       logger.info('dashboard WS client connected');

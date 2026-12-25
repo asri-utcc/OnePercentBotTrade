@@ -25,7 +25,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { getEventBus } = require('./eventBus');
+const eventBus = require('./eventBus');
 const logger = require('../utils/logger');
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 min — periodic checks
@@ -125,7 +125,7 @@ async function checkIntegrity({ srcDir, licenseCodeHash, force = false } = {}) {
       fileCount: cmp.fileCount,
     }, 'anti-tamper: mismatch detected');
     try {
-      const bus = getEventBus();
+      const bus = eventBus.getEventBus ? eventBus.getEventBus() : eventBus;
       bus.emit('antiTamper:detected', {
         mismatches: cmp.mismatches || [],
         manifestHash: cmp.manifestHash,
