@@ -4063,8 +4063,18 @@ class Trader {
         }
 
         // Quant Entry Shield 1: BTC Flash-Dump Shield (cached 30s, fail-open)
+        // FIX-2026-12-26: log-only unless QUANT_BTC_FLASH_SHIELD=true — scripts/replay-entry-filters.js
+        //   (4,394 real trades) found the S1 entries it would block hit TP 98.7% of the time and
+        //   were net positive in every month (+3.05 USDT per $6 position). Still fetched: the ML
+        //   filter uses its BTC metrics.
         const btcCheck = await quantEntryFilter.checkBtcFlashDump(binanceRest);
-        if (btcCheck && btcCheck.blocked) {
+        if (btcCheck && btcCheck.blocked && process.env.QUANT_BTC_FLASH_SHIELD !== 'true') {
+          logger.info({
+            botId: this.bot._id.toString(),
+            symbol: this.bot.symbol,
+            reason: btcCheck.reason,
+          }, 'trader: BTC Flash-Dump Shield would block (log-only)');
+        } else if (btcCheck && btcCheck.blocked) {
           logger.warn({
             botId: this.bot._id.toString(),
             symbol: this.bot.symbol,
